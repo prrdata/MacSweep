@@ -10,6 +10,9 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 20) {
                 heroHeader
                 systemHealthSection
+                if !viewModel.workspaceMode.isSandboxDemo && !viewModel.mountedExternalVolumes.isEmpty {
+                    externalDrivesSection
+                }
                 summarySection
                 safetyPrivacySection
                 sandboxRow
@@ -160,6 +163,83 @@ struct DashboardView: View {
                     }
                     .frame(width: 96, alignment: .leading)
                 }
+            }
+        }
+    }
+
+    private var externalDrivesSection: some View {
+        AppleGroupedSection(title: "External Drives", trailingText: "Opt-In Only") {
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(viewModel.mountedExternalVolumes.enumerated()), id: \.element.id) { idx, vol in
+                    externalDriveRow(vol)
+                    if idx < viewModel.mountedExternalVolumes.count - 1 {
+                        Divider()
+                    }
+                }
+            }
+        }
+    }
+
+    private func externalDriveRow(_ vol: ExternalVolume) -> some View {
+        let usageTint: Color
+        if !vol.canSafelyMoveToTrash {
+            usageTint = CalmTheme.caution
+        } else if vol.usedFraction > 0.85 {
+            usageTint = CalmTheme.alert
+        } else if vol.usedFraction > 0.70 {
+            usageTint = CalmTheme.caution
+        } else {
+            usageTint = CalmTheme.accent
+        }
+
+        return HStack(alignment: .center, spacing: 12) {
+            AppleIconBadge(
+                systemImage: vol.symbolName,
+                tint: vol.canSafelyMoveToTrash ? CalmTheme.accent : CalmTheme.caution,
+                size: 28
+            )
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(vol.name)
+                        .font(CalmTheme.Typography.rowTitle)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Text(vol.fileSystemType)
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    if let badge = vol.safetyBadgeText {
+                        CalmBadge(text: badge, tint: CalmTheme.caution)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Text(vol.formattedCapacitySummary)
+                        .font(CalmTheme.Typography.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                AppleUsageBar(fraction: vol.usedFraction, tint: usageTint, height: 5)
+            }
+
+            HStack(spacing: 6) {
+                Button("Space Lens") {
+                    viewModel.selectExternalVolume(vol, andScan: .spaceLens)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.isScanning)
+
+                Button("Duplicates") {
+                    viewModel.selectExternalVolume(vol, andScan: .duplicates)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.isScanning)
             }
         }
     }
@@ -378,6 +458,7 @@ struct DashboardView: View {
 private struct AppleUsageBar: View {
     let fraction: Double
     let tint: Color
+    var height: CGFloat = 7
 
     private var clamped: Double {
         min(max(fraction, 0), 1)
@@ -390,10 +471,10 @@ private struct AppleUsageBar: View {
                     .fill(Color.primary.opacity(0.08))
                 Capsule()
                     .fill(tint)
-                    .frame(width: max(clamped > 0 ? 6 : 0, geo.size.width * clamped))
+                    .frame(width: min(geo.size.width, max(clamped > 0 ? height : 0, geo.size.width * clamped)))
             }
         }
-        .frame(height: 7)
+        .frame(height: height)
         .accessibilityElement(children: .ignore)
         .accessibilityValue("\(Int((clamped * 100).rounded())) percent")
     }

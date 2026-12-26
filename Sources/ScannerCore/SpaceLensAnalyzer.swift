@@ -53,6 +53,13 @@ public struct SpaceLensAnalyzer: Sendable {
 
     public static let alwaysSkippedNames: Set<String> = [
         ".Trash",
+        ".Trashes",
+        ".Spotlight-V100",
+        ".fseventsd",
+        ".DocumentRevisions-V100",
+        ".TemporaryItems",
+        "Backups.backupdb",
+        "EFI",
         "CloudStorage",
         "Mobile Documents",
     ]

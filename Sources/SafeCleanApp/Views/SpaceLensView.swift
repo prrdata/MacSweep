@@ -13,6 +13,8 @@ struct SpaceLensView: View {
         VStack(spacing: 0) {
             headerBar
             Divider()
+            VolumeTargetPickerBar(viewModel: viewModel, section: .spaceLens)
+            Divider()
 
             if let node = currentNode {
                 ScrollView {
@@ -60,15 +62,24 @@ struct SpaceLensView: View {
                 .background(CalmTheme.canvas)
             } else {
                 ContentUnavailableView {
-                    Label("Explore Disk Space with Space Lens", systemImage: "square.grid.3x3.topleft.filled")
+                    Label(
+                        viewModel.activeExternalVolume.map { "Explore \($0.name) with Space Lens" }
+                            ?? "Explore Disk Space with Space Lens",
+                        systemImage: "square.grid.3x3.topleft.filled"
+                    )
                 } description: {
-                    Text("Strictly read-only interactive treemap powered by getattrlistbulk(2). Never follows symlinks or triggers iCloud downloads.")
+                    if let vol = viewModel.activeExternalVolume {
+                        Text("Strictly read-only interactive treemap of \(vol.name) powered by getattrlistbulk(2). Never modifies files, follows symlinks, or triggers iCloud downloads.")
+                    } else {
+                        Text("Strictly read-only interactive treemap powered by getattrlistbulk(2). Never follows symlinks or triggers iCloud downloads.")
+                    }
                 } actions: {
-                    Button("Analyze Space Lens") {
+                    Button(viewModel.activeExternalVolume.map { "Scan \($0.name)" } ?? "Analyze Space Lens") {
                         viewModel.scanModule(.spaceLens)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(CalmTheme.accent)
+                    .disabled(viewModel.isScanning)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CalmTheme.canvas)
@@ -77,6 +88,19 @@ struct SpaceLensView: View {
         .onChange(of: viewModel.snapshot?.scannedAt) { _, _ in
             navigationStack = []
         }
+        .onChange(of: viewModel.snapshot?.spaceLens.rootNode?.path) { _, _ in
+            navigationStack = []
+        }
+        .onChange(of: viewModel.activeExternalVolume?.mountURL) { _, _ in
+            navigationStack = []
+        }
+    }
+
+    private var headerSubtitle: String {
+        if let vol = viewModel.activeExternalVolume {
+            return "Read-only storage map for \(vol.name) via getattrlistbulk(2)"
+        }
+        return "Read-only APFS storage map via getattrlistbulk(2)"
     }
 
     private var headerBar: some View {
@@ -88,7 +112,7 @@ struct SpaceLensView: View {
             )
             CalmPageHeader(
                 title: "Space Lens",
-                subtitle: "Read-only APFS storage map via getattrlistbulk(2)"
+                subtitle: headerSubtitle
             )
 
             Spacer()
@@ -126,7 +150,7 @@ struct SpaceLensView: View {
         CalmCard(padding: 10, surfaceColor: CalmTheme.surface) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    Image(systemName: "folder")
+                    Image(systemName: viewModel.activeExternalVolume == nil ? "folder" : "externaldrive")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(CalmTheme.muted)
 

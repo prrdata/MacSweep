@@ -46,7 +46,7 @@ struct ContentView: View {
                         )
                         Spacer(minLength: 0)
                     }
-                    Text("MacSweep 4.1")
+                    Text("MacSweep 4.2")
                         .font(CalmTheme.Typography.caption)
                         .foregroundStyle(.tertiary)
                 }

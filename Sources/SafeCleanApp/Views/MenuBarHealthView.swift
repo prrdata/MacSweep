@@ -27,7 +27,7 @@ struct MenuBarHealthView: View {
                     Text("MacSweep")
                         .font(CalmTheme.Typography.rowTitle)
                         .foregroundStyle(.primary)
-                    Text("v4.1")
+                    Text("v4.2")
                         .font(CalmTheme.Typography.caption)
                         .foregroundStyle(.tertiary)
                 }

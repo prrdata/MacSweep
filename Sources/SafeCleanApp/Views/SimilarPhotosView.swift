@@ -9,22 +9,47 @@ struct SimilarPhotosView: View {
         viewModel.snapshot?.similarPhotos.groups ?? []
     }
 
+    private var isActiveVolumeReadOnly: Bool {
+        if let vol = viewModel.activeExternalVolume {
+            return !vol.canSafelyMoveToTrash
+        }
+        return false
+    }
+
+    private var headerSubtitle: String {
+        if let vol = viewModel.activeExternalVolume {
+            return "Scanning \(vol.name) · 100% offline Apple Vision Neural Engine · Keep-One Guardrail active"
+        }
+        return "100% offline Apple Vision Neural Engine · Keep-One Guardrail prevents emptying any cluster"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             headerBar
             Divider()
+            VolumeTargetPickerBar(viewModel: viewModel, section: .similarPhotos)
+            Divider()
 
             if groups.isEmpty && (viewModel.snapshot?.similarPhotos.analyzedImageCount ?? 0) == 0 {
                 ContentUnavailableView {
-                    Label("Find Burst & Visually Similar Photos", systemImage: "photo.stack")
+                    Label(
+                        viewModel.activeExternalVolume.map { "Find Similar Photos on \($0.name)" }
+                            ?? "Find Burst & Visually Similar Photos",
+                        systemImage: "photo.stack"
+                    )
                 } description: {
-                    Text("Clusters visually similar shots in Pictures, Downloads, and Desktop using Apple Vision without touching Photos Library internals.")
+                    if let vol = viewModel.activeExternalVolume {
+                        Text("Clusters visually similar shots on \(vol.name) using on-device Apple Vision without modifying files or touching Photos Library internals.")
+                    } else {
+                        Text("Clusters visually similar shots in Pictures, Downloads, and Desktop using Apple Vision without touching Photos Library internals.")
+                    }
                 } actions: {
-                    Button("Scan Photos (Neural Engine)") {
+                    Button(viewModel.activeExternalVolume.map { "Scan \($0.name)" } ?? "Scan Photos (Neural Engine)") {
                         viewModel.scanModule(.similarPhotos)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(CalmTheme.accent)
+                    .disabled(viewModel.isScanning)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CalmTheme.canvas)
@@ -32,7 +57,11 @@ struct SimilarPhotosView: View {
                 ContentUnavailableView(
                     "No Visually Similar Clusters Found",
                     systemImage: "checkmark.circle",
-                    description: Text("No near-identical or burst photos exceeded the Vision similarity threshold.")
+                    description: Text(
+                        viewModel.activeExternalVolume.map {
+                            "No near-identical or burst photos on \($0.name) exceeded the Vision similarity threshold."
+                        } ?? "No near-identical or burst photos exceeded the Vision similarity threshold."
+                    )
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CalmTheme.canvas)
@@ -97,7 +126,7 @@ struct SimilarPhotosView: View {
                 )
                 CalmPageHeader(
                     title: "Similar Photos",
-                    subtitle: "100% offline Apple Vision Neural Engine · Keep-One Guardrail prevents emptying any cluster"
+                    subtitle: headerSubtitle
                 )
                 Spacer()
                 if let res = viewModel.snapshot?.similarPhotos, res.analyzedImageCount > 0 {
@@ -119,6 +148,15 @@ struct SimilarPhotosView: View {
                     tint: CalmTheme.safe
                 )
 
+                if let vol = viewModel.activeExternalVolume, !vol.canSafelyMoveToTrash {
+                    CalmBadge(
+                        text: "Read-Only · Trash Disabled",
+                        systemImage: "lock.shield",
+                        tint: CalmTheme.caution
+                    )
+                    .help(vol.safetyNote)
+                }
+
                 Spacer()
 
                 Button("Scan Photos") {
@@ -133,7 +171,7 @@ struct SimilarPhotosView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(groups.isEmpty)
+                .disabled(groups.isEmpty || isActiveVolumeReadOnly)
 
                 Button("Clear") {
                     viewModel.clearSelection()
@@ -149,10 +187,24 @@ struct SimilarPhotosView: View {
     }
 
     private var actionFooter: some View {
-        HStack {
-            Text("\(viewModel.selectedItems.count) item(s) selected · \(ByteCountFormatter.string(fromByteCount: Int64(min(viewModel.selectedTotalBytes, UInt64(Int64.max))), countStyle: .file))")
-                .font(CalmTheme.Typography.rowTitle.monospacedDigit())
-                .foregroundStyle(.primary)
+        HStack(spacing: 12) {
+            if let vol = viewModel.activeExternalVolume, !vol.canSafelyMoveToTrash {
+                HStack(spacing: 8) {
+                    CalmBadge(
+                        text: "Trash Disabled",
+                        systemImage: "lock.shield",
+                        tint: CalmTheme.caution
+                    )
+                    Text("\(vol.name): \(vol.safetyNote)")
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            } else {
+                Text("\(viewModel.selectedItems.count) item(s) selected · \(ByteCountFormatter.string(fromByteCount: Int64(min(viewModel.selectedTotalBytes, UInt64(Int64.max))), countStyle: .file))")
+                    .font(CalmTheme.Typography.rowTitle.monospacedDigit())
+                    .foregroundStyle(.primary)
+            }
             Spacer()
             Button {
                 viewModel.runDryRunPreview()
@@ -161,7 +213,7 @@ struct SimilarPhotosView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(CalmTheme.accent)
-            .disabled(viewModel.selectedItems.isEmpty || viewModel.isExecuting)
+            .disabled(viewModel.selectedItems.isEmpty || viewModel.isExecuting || isActiveVolumeReadOnly)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)

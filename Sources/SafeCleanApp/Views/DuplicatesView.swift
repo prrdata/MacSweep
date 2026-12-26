@@ -9,22 +9,47 @@ struct DuplicatesView: View {
         viewModel.snapshot?.duplicates.groups ?? []
     }
 
+    private var isActiveVolumeReadOnly: Bool {
+        if let vol = viewModel.activeExternalVolume {
+            return !vol.canSafelyMoveToTrash
+        }
+        return false
+    }
+
+    private var headerSubtitle: String {
+        if let vol = viewModel.activeExternalVolume {
+            return "Scanning \(vol.name) · 3-stage SHA-256 verified · Keep-One Guardrail blocks selecting all copies"
+        }
+        return "3-stage SHA-256 verified · Keep-One Guardrail blocks selecting all copies in any group"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             headerBar
             Divider()
+            VolumeTargetPickerBar(viewModel: viewModel, section: .duplicates)
+            Divider()
 
             if groups.isEmpty && (viewModel.snapshot?.duplicates.scannedFileCount ?? 0) == 0 {
                 ContentUnavailableView {
-                    Label("Find Byte-Identical Duplicates", systemImage: "doc.on.doc")
+                    Label(
+                        viewModel.activeExternalVolume.map { "Find Exact Duplicates on \($0.name)" }
+                            ?? "Find Byte-Identical Duplicates",
+                        systemImage: "doc.on.doc"
+                    )
                 } description: {
-                    Text("Uses size grouping → fast 64 KB head/tail hash → full streaming SHA-256 (O_NOFOLLOW) for zero false positives.")
+                    if let vol = viewModel.activeExternalVolume {
+                        Text("Scans \(vol.name) using size grouping → fast 64 KB head/tail hash → full streaming SHA-256 (O_NOFOLLOW) for zero false positives.")
+                    } else {
+                        Text("Uses size grouping → fast 64 KB head/tail hash → full streaming SHA-256 (O_NOFOLLOW) for zero false positives.")
+                    }
                 } actions: {
-                    Button("Scan Exact Duplicates") {
+                    Button(viewModel.activeExternalVolume.map { "Scan \($0.name)" } ?? "Scan Exact Duplicates") {
                         viewModel.scanModule(.duplicates)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(CalmTheme.accent)
+                    .disabled(viewModel.isScanning)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CalmTheme.canvas)
@@ -32,7 +57,11 @@ struct DuplicatesView: View {
                 ContentUnavailableView(
                     "No Exact Duplicates Found",
                     systemImage: "checkmark.circle",
-                    description: Text("No files >= \(Int(viewModel.duplicateMinMB)) MB shared identical SHA-256 digests.")
+                    description: Text(
+                        viewModel.activeExternalVolume.map {
+                            "No files >= \(Int(viewModel.duplicateMinMB)) MB on \($0.name) shared identical SHA-256 digests."
+                        } ?? "No files >= \(Int(viewModel.duplicateMinMB)) MB shared identical SHA-256 digests."
+                    )
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CalmTheme.canvas)
@@ -111,7 +140,7 @@ struct DuplicatesView: View {
                 )
                 CalmPageHeader(
                     title: "Exact Duplicates",
-                    subtitle: "3-stage SHA-256 verified · Keep-One Guardrail blocks selecting all copies in any group"
+                    subtitle: headerSubtitle
                 )
                 Spacer()
                 if let dup = viewModel.snapshot?.duplicates {
@@ -132,6 +161,15 @@ struct DuplicatesView: View {
                     systemImage: "checkmark.shield",
                     tint: CalmTheme.safe
                 )
+
+                if let vol = viewModel.activeExternalVolume, !vol.canSafelyMoveToTrash {
+                    CalmBadge(
+                        text: "Read-Only · Trash Disabled",
+                        systemImage: "lock.shield",
+                        tint: CalmTheme.caution
+                    )
+                    .help(vol.safetyNote)
+                }
 
                 Spacer()
 
@@ -157,7 +195,7 @@ struct DuplicatesView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(groups.isEmpty)
+                .disabled(groups.isEmpty || isActiveVolumeReadOnly)
 
                 Button("Clear") {
                     viewModel.clearSelection()
@@ -173,10 +211,24 @@ struct DuplicatesView: View {
     }
 
     private var actionFooter: some View {
-        HStack {
-            Text("\(viewModel.selectedItems.count) item(s) selected · \(ByteCountFormatter.string(fromByteCount: Int64(min(viewModel.selectedTotalBytes, UInt64(Int64.max))), countStyle: .file))")
-                .font(CalmTheme.Typography.rowTitle.monospacedDigit())
-                .foregroundStyle(.primary)
+        HStack(spacing: 12) {
+            if let vol = viewModel.activeExternalVolume, !vol.canSafelyMoveToTrash {
+                HStack(spacing: 8) {
+                    CalmBadge(
+                        text: "Trash Disabled",
+                        systemImage: "lock.shield",
+                        tint: CalmTheme.caution
+                    )
+                    Text("\(vol.name): \(vol.safetyNote)")
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            } else {
+                Text("\(viewModel.selectedItems.count) item(s) selected · \(ByteCountFormatter.string(fromByteCount: Int64(min(viewModel.selectedTotalBytes, UInt64(Int64.max))), countStyle: .file))")
+                    .font(CalmTheme.Typography.rowTitle.monospacedDigit())
+                    .foregroundStyle(.primary)
+            }
             Spacer()
             Button {
                 viewModel.runDryRunPreview()
@@ -185,7 +237,7 @@ struct DuplicatesView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(CalmTheme.accent)
-            .disabled(viewModel.selectedItems.isEmpty || viewModel.isExecuting)
+            .disabled(viewModel.selectedItems.isEmpty || viewModel.isExecuting || isActiveVolumeReadOnly)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)

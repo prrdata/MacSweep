@@ -28,7 +28,7 @@ public struct ScanDiagnostic: Identifiable, Sendable, Equatable {
 public struct ScanEnvironment: Sendable, Equatable {
     public let homeDirectory: URL
     public let applicationDirectories: [URL]
-    public let largeFileRoots: [URL]
+    public var largeFileRoots: [URL]
     public let languageScanRoots: [URL]
     public let auditLogDirectory: URL
 
@@ -60,6 +60,11 @@ public struct ScanEnvironment: Sendable, Equatable {
     public var excludedPathPatterns: [String]
     /// Preferred language codes preserved when scanning `.lproj` directories.
     public var preferredLanguages: [String]
+    /// Strictly opt-in local writable external volume roots authorized by the user for storage/media scanning.
+    /// Empty by default — external volumes are never included unless explicitly selected.
+    public var authorizedExternalTrashRoots: [URL]
+    /// External volumes restricted to read-only inspection (Time Machine backups, read-only filesystems, network shares).
+    public var readOnlyExternalRoots: [URL]
     /// Reference timestamp used for deterministic age calculations.
     public var referenceDate: Date
 
@@ -69,6 +74,13 @@ public struct ScanEnvironment: Sendable, Equatable {
         ".hg",
         "node_modules",
         ".Trash",
+        ".Trashes",
+        ".Spotlight-V100",
+        ".fseventsd",
+        ".DocumentRevisions-V100",
+        ".TemporaryItems",
+        "Backups.backupdb",
+        "EFI",
         "Library",
         ".photoslibrary",
         ".musiclibrary",
@@ -105,6 +117,8 @@ public struct ScanEnvironment: Sendable, Equatable {
         queryLiveSystemCommands: Bool = true,
         excludedPathPatterns: [String] = ScanEnvironment.defaultExcludedPatterns,
         preferredLanguages: [String] = Locale.preferredLanguages,
+        authorizedExternalTrashRoots: [URL] = [],
+        readOnlyExternalRoots: [URL] = [],
         referenceDate: Date = Date()
     ) {
         self.homeDirectory = homeDirectory
@@ -139,7 +153,34 @@ public struct ScanEnvironment: Sendable, Equatable {
         self.queryLiveSystemCommands = queryLiveSystemCommands
         self.excludedPathPatterns = excludedPathPatterns
         self.preferredLanguages = preferredLanguages
+        self.authorizedExternalTrashRoots = authorizedExternalTrashRoots
+        self.readOnlyExternalRoots = readOnlyExternalRoots
         self.referenceDate = referenceDate
+    }
+
+    /// Returns a copy of this environment scoped specifically to an explicitly chosen external volume
+    /// for Space Lens, Large & Old Files, Exact Duplicates, and Similar Photos.
+    /// Read-only, network, and Time Machine volumes are enforced as strictly non-trashable.
+    public func scopedToExternalVolume(_ volume: ExternalVolume) -> ScanEnvironment {
+        var copy = self
+        copy.spaceLensRoot = volume.mountURL
+        copy.largeFileRoots = [volume.mountURL]
+        copy.duplicateScanRoots = [volume.mountURL]
+        copy.photoScanRoots = [volume.mountURL]
+        if volume.canSafelyMoveToTrash {
+            copy.authorizedExternalTrashRoots = [volume.mountURL]
+            copy.readOnlyExternalRoots = readOnlyExternalRoots.filter {
+                PathCanonicalizer.normalizeExistingRoot($0.path) != volume.id
+            }
+        } else {
+            copy.authorizedExternalTrashRoots = []
+            var blocked = readOnlyExternalRoots
+            if !blocked.contains(where: { PathCanonicalizer.normalizeExistingRoot($0.path) == volume.id }) {
+                blocked.append(volume.mountURL)
+            }
+            copy.readOnlyExternalRoots = blocked
+        }
+        return copy
     }
 
     public var userCachesDirectory: URL {
@@ -197,7 +238,13 @@ public struct ScanEnvironment: Sendable, Equatable {
         roots.append(contentsOf: duplicateScanRoots)
         roots.append(contentsOf: photoScanRoots)
         roots.append(contentsOf: installerScanRoots)
-        return roots.map { PathCanonicalizer.normalizeExistingRoot($0.path) }
+        roots.append(contentsOf: authorizedExternalTrashRoots)
+        let blockedReadOnly = readOnlyExternalRoots.map { PathCanonicalizer.normalizeExistingRoot($0.path) }
+        return roots
+            .map { PathCanonicalizer.normalizeExistingRoot($0.path) }
+            .filter { candidate in
+                !blockedReadOnly.contains(where: { PathCanonicalizer.isEqualOrInside(path: candidate, prefix: $0) })
+            }
     }
 
     public func makeHardBlocklist(
@@ -208,6 +255,7 @@ public struct ScanEnvironment: Sendable, Equatable {
         HardBlocklist(
             homeDirectory: homeDirectory.path,
             allowedRoots: allowedTrashRoots,
+            readOnlyBlockedRoots: readOnlyExternalRoots.map { PathCanonicalizer.normalizeExistingRoot($0.path) },
             auditLogDirectory: auditLogDirectory.path,
             selfBundlePath: selfBundlePath,
             sipProvider: sipProvider,

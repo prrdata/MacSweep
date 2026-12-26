@@ -80,6 +80,15 @@ public final class AppViewModel {
     public var selectedItemIDs: Set<UUID> = []
     public var selectedAppID: String?
 
+    // Opt-in external & secondary volumes (strictly never scanned automatically)
+    public var mountedExternalVolumes: [ExternalVolume] = []
+    public var selectedExternalVolumeID: String? = nil
+
+    public var activeExternalVolume: ExternalVolume? {
+        guard !workspaceMode.isSandboxDemo, let selectedExternalVolumeID else { return nil }
+        return mountedExternalVolumes.first(where: { $0.id == selectedExternalVolumeID })
+    }
+
     // Live streaming progress & per-module busy indicators
     public var isScanning: Bool = false
     public var activeScanModuleLabel: String = ""
@@ -117,6 +126,7 @@ public final class AppViewModel {
     private var sandboxProcessInspector: StaticProcessInspector?
     private var activeSandboxRootURL: URL?
     private var terminateObserver: NSObjectProtocol?
+    private var volumeObservers: [NSObjectProtocol] = []
 
     public init() {
         let prefs = AppPreferences.load()
@@ -131,10 +141,25 @@ public final class AppViewModel {
 
         refreshFullDiskAccessStatus()
         refreshSystemHealth()
+        refreshMountedExternalVolumes()
         if prefs.trashWatcherEnabled {
             setTrashWatcherEnabled(true, persist: false)
         }
         Task { await refreshAuditLog() }
+
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let volumeNotificationNames: [NSNotification.Name] = [
+            NSWorkspace.didMountNotification,
+            NSWorkspace.didUnmountNotification,
+            NSWorkspace.didRenameVolumeNotification,
+        ]
+        volumeObservers = volumeNotificationNames.map { name in
+            workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshMountedExternalVolumes()
+                }
+            }
+        }
 
         terminateObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -186,6 +211,11 @@ public final class AppViewModel {
             NotificationCenter.default.removeObserver(terminateObserver)
             self.terminateObserver = nil
         }
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for observer in volumeObservers {
+            workspaceCenter.removeObserver(observer)
+        }
+        volumeObservers.removeAll()
     }
 
     private func cleanupActiveSandboxDirectory() {
@@ -197,6 +227,29 @@ public final class AppViewModel {
 
     public func refreshSystemHealth() {
         systemHealth = SystemHealthInspector.capture()
+    }
+
+    public func refreshMountedExternalVolumes() {
+        let discovered = ExternalVolumeInspector.discoverMountedVolumes()
+        mountedExternalVolumes = discovered
+        if let selectedID = selectedExternalVolumeID,
+           !discovered.contains(where: { $0.id == selectedID }) {
+            selectedExternalVolumeID = nil
+            selectedItemIDs.removeAll()
+            statusBanner = "Selected external drive was ejected — switched back to Macintosh HD."
+        }
+    }
+
+    public func selectExternalVolume(_ volume: ExternalVolume?, andScan section: SidebarSection? = nil) {
+        let targetID = workspaceMode.isSandboxDemo ? nil : volume?.id
+        if selectedExternalVolumeID != targetID {
+            selectedExternalVolumeID = targetID
+            selectedItemIDs.removeAll()
+        }
+        if let section {
+            selectedSection = section
+            scanModule(section)
+        }
     }
 
     public func setTrashWatcherEnabled(_ enabled: Bool, persist: Bool = true) {
@@ -232,6 +285,12 @@ public final class AppViewModel {
             env.oldFileMinAgeDays = max(1, oldFileMinDays)
             env.duplicateMinSizeBytes = UInt64(max(1, duplicateMinMB)) * 1_048_576
             env.excludedPathPatterns = excluded
+            env.readOnlyExternalRoots = mountedExternalVolumes
+                .filter { !$0.canSafelyMoveToTrash }
+                .map(\.mountURL)
+            if let vol = activeExternalVolume, vol.canSafelyMoveToTrash {
+                env.authorizedExternalTrashRoots = [vol.mountURL]
+            }
             return env
 
         case .sandboxDemo(let rootURL):
@@ -249,8 +308,18 @@ public final class AppViewModel {
         }
     }
 
+    public func storageScanEnvironment() -> ScanEnvironment {
+        if let vol = activeExternalVolume {
+            return currentEnvironment.scopedToExternalVolume(vol)
+        }
+        return currentEnvironment
+    }
+
     public func makeSafetyEngine() -> SafetyEngine {
-        let env = currentEnvironment
+        makeSafetyEngine(for: currentEnvironment)
+    }
+
+    public func makeSafetyEngine(for env: ScanEnvironment) -> SafetyEngine {
         let auditLogger = AuditLogger(auditDirectory: env.auditLogDirectory)
 
         switch workspaceMode {
@@ -370,9 +439,20 @@ public final class AppViewModel {
         scanTask?.cancel()
         isScanning = true
         errorBanner = nil
-        activeScanModuleLabel = section.rawValue
-        let env = currentEnvironment
-        let engine = makeSafetyEngine()
+
+        let isStorageSection: Bool
+        switch section {
+        case .spaceLens, .duplicates, .similarPhotos, .largeOldFiles:
+            isStorageSection = true
+        default:
+            isStorageSection = false
+        }
+
+        let targetExternalVolume = isStorageSection ? activeExternalVolume : nil
+        activeScanModuleLabel = targetExternalVolume.map { "\(section.rawValue) (\($0.name))" } ?? section.rawValue
+
+        let env = isStorageSection ? storageScanEnvironment() : currentEnvironment
+        let engine = makeSafetyEngine(for: env)
         var current = snapshot ?? .empty
 
         scanTask = Task { [weak self] in
@@ -424,7 +504,11 @@ public final class AppViewModel {
                 guard !Task.isCancelled else { return }
                 current.scannedAt = Date()
                 self.snapshot = current
-                self.statusBanner = "\(section.rawValue) scan complete."
+                if let targetExternalVolume {
+                    self.statusBanner = "\(section.rawValue) scan complete on \(targetExternalVolume.name)."
+                } else {
+                    self.statusBanner = "\(section.rawValue) scan complete."
+                }
             } catch is CancellationError {
                 self.statusBanner = "\(section.rawValue) scan cancelled."
             } catch {
@@ -655,6 +739,9 @@ public final class AppViewModel {
             }
 
             self.refreshSystemHealth()
+            if !self.workspaceMode.isSandboxDemo {
+                self.refreshMountedExternalVolumes()
+            }
             self.statusBanner = "Moved \(report.trashedCount) item(s) to Trash (\(report.blockedCount) blocked, \(report.failedCount) failed). Undo available in Activity Log."
             await self.refreshAuditLog()
         }
@@ -745,6 +832,7 @@ public final class AppViewModel {
 
     public func switchToSandboxDemo() {
         cleanupActiveSandboxDirectory()
+        selectedExternalVolumeID = nil
         isScanning = true
         activeScanModuleLabel = "Preparing Demo Sandbox"
         errorBanner = nil
@@ -761,6 +849,7 @@ public final class AppViewModel {
                     RunningAppInfo(bundleIdentifier: "com.tinyspeck.slackmacgap", bundlePath: "/Applications/Slack.app", localizedName: "Slack")
                 ])
                 self.workspaceMode = .sandboxDemo(rootURL: demoRoot)
+                self.selectedExternalVolumeID = nil
                 self.snapshot = nil
                 self.selectedItemIDs = []
                 self.isScanning = false
@@ -877,7 +966,7 @@ public final class AppViewModel {
         let plist: [String: Any] = [
             "CFBundleIdentifier": "com.demo.DemoTool",
             "CFBundleDisplayName": "DemoTool",
-            "CFBundleShortVersionString": "4.1.0",
+            "CFBundleShortVersionString": "4.2.0",
         ]
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             .write(to: appContents.appendingPathComponent("Info.plist"))
@@ -967,8 +1056,10 @@ public final class AppViewModel {
         self.largeFileMinMB = AppPreferences.load().largeFileMinMB
         self.sandboxProcessInspector = nil
         self.workspaceMode = .liveUserHome
+        self.selectedExternalVolumeID = nil
         self.snapshot = nil
         self.selectedItemIDs = []
+        self.refreshMountedExternalVolumes()
         self.statusBanner = "Switched to Live Home mode and cleaned up temporary Demo Sandbox files."
         Task { await refreshAuditLog() }
     }

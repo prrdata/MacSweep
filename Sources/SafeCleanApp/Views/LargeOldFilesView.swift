@@ -1,4 +1,5 @@
 import SafetyCore
+import ScannerCore
 import SwiftUI
 
 struct LargeOldFilesView: View {
@@ -14,22 +15,40 @@ struct LargeOldFilesView: View {
         }
     }
 
+    private var headerSubtitle: String {
+        if let vol = viewModel.activeExternalVolume {
+            return "Strictly read-only size & age index on \(vol.name) · Never downloads iCloud placeholders"
+        }
+        return "Strictly read-only size & age index · Never downloads iCloud placeholders"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             headerBar
             Divider()
+            VolumeTargetPickerBar(viewModel: viewModel, section: .largeOldFiles)
+            Divider()
 
             if items.isEmpty && (viewModel.snapshot?.largeOldFiles.scannedFileCount ?? 0) == 0 {
                 ContentUnavailableView {
-                    Label("Index Large & Old Files (Read-Only)", systemImage: "doc.text.magnifyingglass")
+                    Label(
+                        viewModel.activeExternalVolume.map { "Index Large & Old Files on \($0.name)" }
+                            ?? "Index Large & Old Files (Read-Only)",
+                        systemImage: "doc.text.magnifyingglass"
+                    )
                 } description: {
-                    Text("Uses getattrlistbulk(2) to index large or old files strictly read-only without downloading iCloud placeholders.")
+                    if let vol = viewModel.activeExternalVolume {
+                        Text("Uses getattrlistbulk(2) to index large or old files on \(vol.name) strictly read-only without modifying files or downloading iCloud placeholders.")
+                    } else {
+                        Text("Uses getattrlistbulk(2) to index large or old files strictly read-only without downloading iCloud placeholders.")
+                    }
                 } actions: {
-                    Button("Build Read-Only Index") {
+                    Button(viewModel.activeExternalVolume.map { "Scan \($0.name)" } ?? "Build Read-Only Index") {
                         viewModel.scanModule(.largeOldFiles)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(CalmTheme.accent)
+                    .disabled(viewModel.isScanning)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CalmTheme.canvas)
@@ -37,7 +56,11 @@ struct LargeOldFilesView: View {
                 ContentUnavailableView(
                     "No Files Matched Thresholds",
                     systemImage: "checkmark.circle",
-                    description: Text("No files exceeded the size or age criteria outside excluded paths.")
+                    description: Text(
+                        viewModel.activeExternalVolume.map {
+                            "No files on \($0.name) exceeded the size or age criteria outside excluded paths."
+                        } ?? "No files exceeded the size or age criteria outside excluded paths."
+                    )
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CalmTheme.canvas)
@@ -45,7 +68,7 @@ struct LargeOldFilesView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         AppleGroupedSection(
-                            title: "Indexed Files",
+                            title: viewModel.activeExternalVolume.map { "Indexed Files — \($0.name)" } ?? "Indexed Files",
                             trailingText: "\(items.count) shown"
                         ) {
                             LazyVStack(spacing: 0) {
@@ -76,7 +99,7 @@ struct LargeOldFilesView: View {
                 )
                 CalmPageHeader(
                     title: "Large & Old Files",
-                    subtitle: "Strictly read-only size & age index · Never downloads iCloud placeholders"
+                    subtitle: headerSubtitle
                 )
                 Spacer()
                 if let res = viewModel.snapshot?.largeOldFiles {

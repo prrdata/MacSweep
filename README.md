@@ -15,10 +15,11 @@ A local-first, zero-telemetry, zero-`sudo` macOS 14+ cleanup, storage analysis, 
 
 ---
 
-## Features (v4.1)
+## Features (v4.2)
 
 | Module | Capabilities |
 | :--- | :--- |
+| **Opt-In External Drive Scanning** | Live USB/Thunderbolt/SD mount & eject detection (`NSWorkspace`), clean Location picker across **Space Lens**, **Exact Duplicates**, **Similar Photos**, and **Large & Old Files**, conditional Dashboard **External Drives** quick-access cards, automatic hard-blocking of `.Spotlight-V100` / `.Trashes` / `.fseventsd` / `Backups.backupdb` / `EFI`, and fail-closed read-only enforcement on Time Machine backups, read-only drives, and network shares |
 | **Encrypted Password Vault & Watchtower** | 1Password-grade Two-Secret Key Derivation (Master Password + 128-bit Secret Key, 600k-round `PBKDF2-HMAC-SHA512` + `HKDF-SHA256`), `AES-256-GCM` with per-item AAD, `RSA-4096-OAEP-SHA256` hybrid recovery kits with `.msrecovery` file export/import, Master Password re-keying, full login edit/delete confirmation, Touch ID & `ThisDeviceOnly` Keychain, `memset_s` memory wiping, concealed 30s auto-clearing clipboard, explicit CSV import (Chrome, Apple Passwords, 1Password, Bitwarden), offline + opt-in k-Anonymity breach checks (5-char SHA-1 prefix + `Add-Padding: true`), and guided password rotation (`/.well-known/change-password`, CSPRNG generator, encrypted password history) |
 | **Minimalist Apple-Native UI & Reliability** | Clean macOS Sequoia / iOS HIG design system (`CalmTheme`) using SF Pro & SF Pro Rounded typography, light/dark grouped surfaces, low-glare semantic colors, persistent `UserDefaults` preferences + native `Settings` (`Cmd+,`), `MacSweep` menu bar keyboard shortcuts (`Cmd+R`, `Cmd+Shift+L`, `Cmd+Shift+D`, `Cmd+1..5`), **Scan Diagnostics** inspector surfacing macOS TCC / permission-denied paths, background ImageIO thumbnail decoding & CSV parsing, VoiceOver accessibility, and graceful app termination cleanup |
 | **Smart Care & Telemetry** | Fast streaming Smart Care scan, independent per-module scanning, live APFS disk/purgeable, RAM, CPU/Thermal, and Battery telemetry |

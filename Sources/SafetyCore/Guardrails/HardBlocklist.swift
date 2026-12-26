@@ -6,6 +6,7 @@ import Security
 public struct HardBlocklist: Sendable {
     public let homeDirectory: String
     public let allowedRoots: Set<String>
+    public let readOnlyBlockedRoots: Set<String>
     public let auditLogDirectory: String
     public let selfBundlePath: String?
     public let sipProvider: any SIPStatusProvider
@@ -35,6 +36,19 @@ public struct HardBlocklist: Sendable {
         "msrecovery",
     ]
 
+    /// Volume-level macOS metadata & backup folders unconditionally blocked on internal and external drives.
+    public static let protectedVolumeMetadataComponents: Set<String> = [
+        ".spotlight-v100",
+        ".trashes",
+        ".fseventsd",
+        ".documentrevisions-v100",
+        ".temporaryitems",
+        "backups.backupdb",
+        ".mobilebackups",
+        "efi",
+        ".apdisk",
+    ]
+
     /// Browser, Electron, and developer authentication/session components that must NEVER be cleaned by cache profiles.
     public static let protectedSessionAuthComponents: Set<String> = [
         "local storage",
@@ -59,6 +73,7 @@ public struct HardBlocklist: Sendable {
     public init(
         homeDirectory: String,
         allowedRoots: [String],
+        readOnlyBlockedRoots: [String] = [],
         auditLogDirectory: String,
         selfBundlePath: String? = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main.bundlePath : nil,
         sipProvider: any SIPStatusProvider = POSIXSIPStatusProvider(),
@@ -66,6 +81,7 @@ public struct HardBlocklist: Sendable {
     ) {
         self.homeDirectory = PathCanonicalizer.normalizeExistingRoot(homeDirectory)
         self.allowedRoots = Set(allowedRoots.map { PathCanonicalizer.normalizeExistingRoot($0) })
+        self.readOnlyBlockedRoots = Set(readOnlyBlockedRoots.map { PathCanonicalizer.normalizeExistingRoot($0) })
         self.auditLogDirectory = PathCanonicalizer.normalizeExistingRoot(auditLogDirectory)
         self.selfBundlePath = selfBundlePath.map { PathCanonicalizer.normalizeExistingRoot($0) }
         self.sipProvider = sipProvider
@@ -135,6 +151,13 @@ public struct HardBlocklist: Sendable {
             return .protectedRootDirectory(path: normPath)
         }
 
+        // 2b. Read-only, network, or Time Machine external volumes (strictly inspection-only; never trashable)
+        for roRoot in readOnlyBlockedRoots {
+            if PathCanonicalizer.isEqualOrInside(path: normPath, prefix: roRoot) {
+                return .protectedSystemPath(prefix: "Read-only or Time Machine volume (\(roRoot))")
+            }
+        }
+
         // 3. Keychains, login stores, and sensitive user credential directories
         for credPrefix in protectedCredentialPrefixes {
             if PathCanonicalizer.isEqualOrInside(path: normPath, prefix: credPrefix) {
@@ -149,9 +172,12 @@ public struct HardBlocklist: Sendable {
             }
         }
 
-        // 3b. Browser / Electron / Dev tool authentication & session data protection (defense in depth).
+        // 3b. Browser / Electron / Dev tool authentication & session data + external volume metadata protection (defense in depth).
         let pathComponentsLower = normPath.split(separator: "/").map { $0.lowercased() }
         for comp in pathComponentsLower {
+            if Self.protectedVolumeMetadataComponents.contains(comp) {
+                return .protectedSystemPath(prefix: comp)
+            }
             if Self.protectedSessionAuthComponents.contains(comp) {
                 return .sessionOrAuthData(detail: "Protected auth/session component '\(comp)' in \(normPath)")
             }

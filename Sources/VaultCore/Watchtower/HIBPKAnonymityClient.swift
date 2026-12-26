@@ -11,7 +11,7 @@ public protocol RangeLookupTransport: Sendable {
 /// enforcing strict k-Anonymity prefix validation, `Add-Padding: true`, and ephemeral no-cache sessions.
 public struct URLSessionHIBPTransport: RangeLookupTransport, Sendable {
     public static let endpointBaseURL = "https://api.pwnedpasswords.com/range/"
-    public static let userAgent = "MacSweep-Watchtower/4.1"
+    public static let userAgent = "MacSweep-Watchtower/4.2"
 
     private let session: URLSession
 
