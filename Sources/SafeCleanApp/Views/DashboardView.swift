@@ -40,12 +40,12 @@ struct DashboardView: View {
                         Image(systemName: "shield.lefthalf.filled")
                             .font(.title2)
                             .foregroundStyle(.mint)
-                        Text("MacSweep v3.0 — Smart Care")
+                        Text("MacSweep v4.0 — Smart Care & Vault")
                             .font(.title)
                             .fontWeight(.bold)
                             .foregroundStyle(.white)
                     }
-                    Text("Kernel-speed APFS scanner (`getattrlistbulk`), Apple Vision Neural Engine photo clustering, cryptographic signature auditing, Dry-Run diffs, and SHA-256 verified Undo.")
+                    Text("Kernel-speed APFS scanner, Apple Vision photo clustering, cryptographic signature auditing, 2SKD+AES-256-GCM+RSA-4096 Password Vault & Watchtower, Dry-Run diffs, and SHA-256 Undo.")
                         .font(.callout)
                         .foregroundStyle(.white.opacity(0.86))
                         .fixedSize(horizontal: false, vertical: true)
@@ -221,6 +221,19 @@ struct DashboardView: View {
                 tint: (viewModel.snapshot?.securityAudit.suspiciousCount ?? 0) > 0 ? .orange : .teal
             )
             .onTapGesture { viewModel.selectedSection = .securityAudit }
+
+            MetricCard(
+                title: "Password Vault & Watchtower",
+                value: viewModel.vaultViewModel.isUnlocked
+                    ? "\(viewModel.vaultViewModel.watchtowerSummary?.overallScore ?? 100)/100"
+                    : (viewModel.vaultViewModel.isInitialized ? "Locked" : "Setup"),
+                subtitle: viewModel.vaultViewModel.isUnlocked
+                    ? "\(viewModel.vaultViewModel.watchtowerSummary?.compromisedCount ?? 0) compromised • \(viewModel.vaultViewModel.items.count) logins"
+                    : "2SKD + AES-256-GCM + RSA-4096",
+                systemImage: "key.viewfinder",
+                tint: .teal
+            )
+            .onTapGesture { viewModel.selectedSection = .passwordVault }
 
             MetricCard(
                 title: "Orphaned Leftovers",

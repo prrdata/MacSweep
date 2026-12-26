@@ -10,6 +10,8 @@ Config/AppIcon.icns
 .env.*
 *.keychain
 *.keychain-db
+*.msvault
+*.msrecovery
 *.p12
 *.mobileprovision
 audit-logs/

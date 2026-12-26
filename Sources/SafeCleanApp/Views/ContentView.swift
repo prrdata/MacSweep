@@ -24,6 +24,7 @@ struct ContentView: View {
                     sidebarRow(.largeOldFiles)
                 }
                 Section("Protection & System") {
+                    sidebarRow(.passwordVault)
                     sidebarRow(.securityAudit)
                     sidebarRow(.maintenance)
                     sidebarRow(.activityLog)
@@ -42,7 +43,7 @@ struct ContentView: View {
                             .font(.caption)
                             .fontWeight(.medium)
                     }
-                    Text("v3.0 • getattrlistbulk • Trash Only")
+                    Text("v4.0 • Vault 2SKD+RSA • Trash Only")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -140,6 +141,8 @@ struct ContentView: View {
                         SimilarPhotosView(viewModel: viewModel)
                     case .largeOldFiles:
                         LargeOldFilesView(viewModel: viewModel)
+                    case .passwordVault:
+                        PasswordVaultView(vaultVM: viewModel.vaultViewModel)
                     case .securityAudit:
                         SecurityAuditView(viewModel: viewModel)
                     case .maintenance:
@@ -221,6 +224,17 @@ struct ContentView: View {
             pillCount(viewModel.snapshot?.similarPhotos.groups.count ?? 0)
         case .largeOldFiles:
             pillCount(viewModel.snapshot?.largeOldFiles.items.count ?? 0)
+        case .passwordVault:
+            let compromised = viewModel.vaultViewModel.watchtowerSummary?.compromisedCount ?? 0
+            if compromised > 0 {
+                Text("\(compromised)")
+                    .font(.caption2).fontWeight(.bold)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.red, in: Capsule())
+            } else if viewModel.vaultViewModel.isUnlocked {
+                pillCount(viewModel.vaultViewModel.items.count)
+            }
         case .securityAudit:
             let suspicious = viewModel.snapshot?.securityAudit.suspiciousCount ?? 0
             if suspicious > 0 {

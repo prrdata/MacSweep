@@ -31,6 +31,8 @@ public struct HardBlocklist: Sendable {
         "keychain-db",
         "keychain-db-wal",
         "keychain-db-shm",
+        "msvault",
+        "msrecovery",
     ]
 
     /// Browser, Electron, and developer authentication/session components that must NEVER be cleaned by cache profiles.

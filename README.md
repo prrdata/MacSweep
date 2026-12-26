@@ -15,10 +15,11 @@ A local-first, zero-telemetry, zero-`sudo` macOS 14+ cleanup, storage analysis, 
 
 ---
 
-## Features (v3.0)
+## Features (v4.0)
 
 | Module | Capabilities |
 | :--- | :--- |
+| **Encrypted Password Vault & Watchtower** | 1Password-grade Two-Secret Key Derivation (Master Password + 128-bit Secret Key, 600k-round `PBKDF2-HMAC-SHA512` + `HKDF-SHA256`), `AES-256-GCM` with per-item AAD, `RSA-4096-OAEP-SHA256` hybrid recovery kits, Touch ID & `ThisDeviceOnly` Keychain, `memset_s` memory wiping, concealed 30s auto-clearing clipboard, explicit CSV import (Chrome, Apple Passwords, 1Password, Bitwarden), offline + opt-in k-Anonymity breach checks (5-char SHA-1 prefix + `Add-Padding: true`), and guided password rotation (`/.well-known/change-password`, CSPRNG generator, encrypted password history) |
 | **Smart Care & Telemetry** | Fast streaming Smart Care scan, independent per-module scanning, live APFS disk/purgeable, RAM, CPU/Thermal, and Battery telemetry |
 | **Kernel-Speed APFS Engine** | Uses macOS `getattrlistbulk(2)` for fast non-following directory traversal without downloading dataless iCloud placeholders |
 | **System Junk** | User caches, in-root broken symlinks, rotated logs, unsigned unused `.lproj`, and strictly opt-in Xcode DerivedData / Archives |
@@ -39,8 +40,8 @@ A local-first, zero-telemetry, zero-`sudo` macOS 14+ cleanup, storage analysis, 
 
 Requires **macOS 14+** and **Xcode 16+ (Swift 6)**.
 
-### Run the Automated Test Suite (39 Tests — Zero `~/` Writes)
-All tests execute exclusively inside isolated `NSTemporaryDirectory()` synthetic fixtures with a `SyntheticTrashMover`:
+### Run the Automated Test Suite (Zero `~/` Writes)
+All tests execute exclusively inside isolated `NSTemporaryDirectory()` synthetic fixtures with a `SyntheticTrashMover` and in-memory Keychain/Biometrics mocks:
 
 ```bash
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
@@ -63,8 +64,9 @@ For zero-risk manual testing inside the app, click **Launch Safe Demo Sandbox** 
 
 - `Sources/SafetyCore` — Zero-UI safety engine (`FastDirectoryWalker`, `POSIXInspector`, `SymlinkGuard`, `HardBlocklist`, `TOCTOUValidator`, `ContentHasher`, `AuditLogger`, `UndoService`, `SafetyEngine`).
 - `Sources/ScannerCore` — Headless scanners and services (`SystemJunkScanner`, `DeveloperCacheScanner`, `AppCacheProfileScanner`, `HeavyStorageScanner`, `OrphanedLeftoversScanner`, `AppUninstallerScanner`, `SpaceLensAnalyzer`, `DuplicateFileFinder`, `SimilarPhotoFinder`, `LargeOldFilesIndexer`, `LoginItemsInspector`, `PersistenceSecurityAuditor`, `MaintenanceService`, `ScanCoordinator`).
+- `Sources/VaultCore` — Encrypted Password Vault & Watchtower engine (`SecureBytes`, `VaultCryptoEngine`, `BiometricAndKeychain`, `EncryptedVaultStore`, `PasswordCSVImporter`, `HIBPKAnonymityClient`, `PasswordStrengthAnalyzer`, `WatchtowerAuditor`, `PasswordGenerator`, `PasswordRotationAdvisor`).
 - `Sources/SafeCleanApp` — Native macOS 14+ SwiftUI application and `MenuBarExtra` companion.
-- `Tests/` — Hermetic `TestSupport` fixture builder + `SafetyCoreTests` (25 tests) + `ScannerCoreTests` (14 tests).
+- `Tests/` — Hermetic `TestSupport` fixture builder + `SafetyCoreTests` + `ScannerCoreTests` + `VaultCoreTests`.
 
 See [PLAN.md](PLAN.md) for the threat model and security architecture, and [MANUAL_VERIFICATION_CHECKLIST.md](MANUAL_VERIFICATION_CHECKLIST.md) for the QA walkthrough.
 

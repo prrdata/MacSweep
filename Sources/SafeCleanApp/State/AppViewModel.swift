@@ -15,6 +15,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     case duplicates = "Exact Duplicates"
     case similarPhotos = "Similar Photos"
     case largeOldFiles = "Large & Old Files"
+    case passwordVault = "Password Vault"
     case securityAudit = "Security & Login"
     case maintenance = "Maintenance"
     case activityLog = "Activity & Undo Log"
@@ -33,6 +34,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
         case .duplicates: return "doc.on.doc"
         case .similarPhotos: return "photo.stack"
         case .largeOldFiles: return "doc.text.magnifyingglass"
+        case .passwordVault: return "key.viewfinder"
         case .securityAudit: return "checkmark.shield"
         case .maintenance: return "wrench.and.screwdriver"
         case .activityLog: return "clock.arrow.circlepath"
@@ -90,6 +92,9 @@ public final class AppViewModel {
     // Maintenance console logs
     public var maintenanceLogs: [MaintenanceRunResult] = []
     public var runningMaintenanceTaskID: String?
+
+    // Encrypted Password Vault & Watchtower state
+    public let vaultViewModel = VaultViewModel()
 
     // Trash Watcher (opt-in)
     public var trashWatcherEnabled: Bool = false
@@ -334,6 +339,8 @@ public final class AppViewModel {
                     async let sec = coordinator.scanSecurityAudit()
                     current.loginItems = try await login
                     current.securityAudit = try await sec
+                case .passwordVault:
+                    await self.vaultViewModel.refreshVaultStatus()
                 case .maintenance, .activityLog:
                     await self.refreshAuditLog()
                 }

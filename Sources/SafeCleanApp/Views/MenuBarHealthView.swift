@@ -12,7 +12,7 @@ struct MenuBarHealthView: View {
         let health = viewModel.systemHealth
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("MacSweep v3.0", systemImage: "shield.lefthalf.filled")
+                Label("MacSweep v4.0", systemImage: "shield.lefthalf.filled")
                     .font(.headline)
                 Spacer()
                 Text(health.thermalStateLabel)
