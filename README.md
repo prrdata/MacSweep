@@ -1,0 +1,73 @@
+# MacSweep
+
+A local-first, zero-telemetry, zero-`sudo` macOS 14+ cleanup, storage analysis, and persistence security utility written in **Swift 6** and **SwiftUI** — built around non-negotiable filesystem safety invariants.
+
+---
+
+## Core Safety Invariants
+
+- **Dry-Run by Default:** Every cleanup flow runs a zero-mutation Dry-Run Preview diff before any item can be moved to Trash.
+- **Trash-Only Execution (No `rm -rf`):** Items are moved via `FileManager.trashItem(at:resultingItemURL:)`; there is no permanent delete code path.
+- **Hard Blocklist & Session-Auth Protection:** Unconditionally blocks `/System`, `/usr`, `/bin`, `/sbin`, `/private/var/db`, SIP (`SF_RESTRICTED` / `com.apple.rootless`), immutable files (`uchg`/`schg`), Keychains, SSH/AWS/GPG keys, browser/Electron session stores (`Cookies`, `Local Storage`, `Session Storage`, `IndexedDB`, `Login Data`, `key4.db`, `logins.json`), developer credentials (`.npmrc`, `credentials.toml`, `gradle.properties`), running apps, code-signed `.app` `.lproj` resources, and MacSweep's own bundle/audit log.
+- **`O_NOFOLLOW` Symlink Escape Guard & TOCTOU Re-Validation:** Walks parent directories with `openat(..., O_NOFOLLOW | O_DIRECTORY)` and verifies `(st_dev, st_ino, entryType, size, mtime)` via `fstatat(..., AT_SYMLINK_NOFOLLOW)` right before every Trash move.
+- **Tamper-Evident Hash-Chained Audit Log & Verified Undo:** Persists atomic (`fsync` + `rename`) JSONL audit records with SHA-256 / directory-manifest digests and supports single-item or full-session Undo (refusing silent overwrites or tampered Trash files).
+- **100% Offline & Zero Third-Party Dependencies:** Pure Apple frameworks (`Foundation`, `SwiftUI`, `AppKit`, `CryptoKit`, `Vision`, `Security`, `ImageIO`, `IOKit`, `Darwin`).
+
+---
+
+## Features (v3.0)
+
+| Module | Capabilities |
+| :--- | :--- |
+| **Smart Care & Telemetry** | Fast streaming Smart Care scan, independent per-module scanning, live APFS disk/purgeable, RAM, CPU/Thermal, and Battery telemetry |
+| **Kernel-Speed APFS Engine** | Uses macOS `getattrlistbulk(2)` for fast non-following directory traversal without downloading dataless iCloud placeholders |
+| **System Junk** | User caches, in-root broken symlinks, rotated logs, unsigned unused `.lproj`, and strictly opt-in Xcode DerivedData / Archives |
+| **Curated Dev & App Caches** | Homebrew, npm, pnpm, Yarn, pip, uv, SwiftPM, CocoaPods, Cargo, Gradle, Go, CoreSimulator, opt-in Xcode DeviceSupport; surgical Chrome, Brave, Edge, Firefox, Arc, Slack, Discord, VS Code, Cursor, Spotify, Figma, Notion sub-caches (preserving login sessions) |
+| **Heavy Storage** | iOS/iPadOS local backups, Docker/OrbStack/Colima VM disk images, Mail Downloads, forgotten `.dmg`/`.pkg`/`Install macOS` installers, Simulator devices, and local Time Machine APFS snapshots |
+| **App Uninstaller & App Reset** | Discovers `.app` bundles + associated `~/Library` files with real macOS icons, graceful **Quit App to Unlock**, and **App Reset** (clear app state while keeping the `.app`) |
+| **Orphaned Leftovers** | Conservative 30+ day reverse-DNS heuristic detecting stale `~/Library` remnants of uninstalled apps |
+| **Space Lens (Read-Only)** | Interactive proportional treemap with breadcrumb drill-down and ranked folder breakdown |
+| **Exact Duplicates** | 3-stage deduplication (size → 64 KB head/tail SHA-256 → full streaming SHA-256) with a hard **Keep-One Guardrail** |
+| **Similar Photos (Vision)** | On-device Apple Silicon Neural Engine clustering (`VNGenerateImageFeaturePrintRequest`), Best Shot ranking, thumbnails, and Keep-One Guardrail |
+| **Security & Persistence Auditor** | Verifies LaunchAgents/LaunchDaemons with Apple `SecStaticCodeCheckValidity`, inspects browser extension permissions, shell hooks, and crontabs |
+| **Maintenance Toolkit** | User-space tasks with live stdout/stderr console (LaunchServices rebuild, QuickLook reset, unavailable Simulator purge, Homebrew dry-run, APFS snapshot audit) + copyable admin commands |
+| **Menu Bar Companion & Trash Watcher** | Native `MenuBarExtra` health monitor + opt-in `~/.Trash` watcher detecting newly trashed `.app` bundles |
+
+---
+
+## Building & Testing
+
+Requires **macOS 14+** and **Xcode 16+ (Swift 6)**.
+
+### Run the Automated Test Suite (39 Tests — Zero `~/` Writes)
+All tests execute exclusively inside isolated `NSTemporaryDirectory()` synthetic fixtures with a `SyntheticTrashMover`:
+
+```bash
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
+```
+
+### Build a Local `.app` Bundle (`./build/`)
+```bash
+# Release bundle (generates AppIcon.icns automatically, ad-hoc signed, zero sudo)
+./Scripts/bundle_debug_app.sh release
+
+# Launch locally without installing to /Applications
+open ./build/Release/MacSweep.app
+```
+
+For zero-risk manual testing inside the app, click **Launch Safe Demo Sandbox** on the Dashboard to spin up an isolated temporary fixture tree.
+
+---
+
+## Architecture
+
+- `Sources/SafetyCore` — Zero-UI safety engine (`FastDirectoryWalker`, `POSIXInspector`, `SymlinkGuard`, `HardBlocklist`, `TOCTOUValidator`, `ContentHasher`, `AuditLogger`, `UndoService`, `SafetyEngine`).
+- `Sources/ScannerCore` — Headless scanners and services (`SystemJunkScanner`, `DeveloperCacheScanner`, `AppCacheProfileScanner`, `HeavyStorageScanner`, `OrphanedLeftoversScanner`, `AppUninstallerScanner`, `SpaceLensAnalyzer`, `DuplicateFileFinder`, `SimilarPhotoFinder`, `LargeOldFilesIndexer`, `LoginItemsInspector`, `PersistenceSecurityAuditor`, `MaintenanceService`, `ScanCoordinator`).
+- `Sources/SafeCleanApp` — Native macOS 14+ SwiftUI application and `MenuBarExtra` companion.
+- `Tests/` — Hermetic `TestSupport` fixture builder + `SafetyCoreTests` (25 tests) + `ScannerCoreTests` (14 tests).
+
+See [PLAN.md](PLAN.md) for the threat model and security architecture, and [MANUAL_VERIFICATION_CHECKLIST.md](MANUAL_VERIFICATION_CHECKLIST.md) for the QA walkthrough.
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

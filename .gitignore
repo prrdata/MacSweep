@@ -1,0 +1,15 @@
+.build/
+.swiftpm/
+build/
+DerivedData/
+.DS_Store
+*.xcuserstate
+*.app
+Config/AppIcon.icns
+.env
+.env.*
+*.keychain
+*.keychain-db
+*.p12
+*.mobileprovision
+audit-logs/
