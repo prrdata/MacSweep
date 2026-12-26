@@ -778,4 +778,66 @@ struct WatchtowerImportAndRotationTests {
         #expect(afterSummary.itemAudits.first?.rotationStatus == .rotated)
         #expect(afterSummary.itemAudits.first?.findings.isEmpty == true)
     }
+
+    // MARK: - 7. Offline & Timeout HIBP Error Reporting
+
+    @Test("URLSessionHIBPTransport maps offline and timeout URLErrors into clear user-facing VaultError.breachCheckFailed messages")
+    func hibpTransportMapsOfflineAndTimeoutErrorsCleanly() async throws {
+        let offlineSession = StubErrorURLProtocol.makeSession(error: URLError(.notConnectedToInternet))
+        let offlineTransport = URLSessionHIBPTransport(session: offlineSession)
+        do {
+            _ = try await offlineTransport.fetchRange(prefix: "5BAA6", addPadding: true)
+            Issue.record("Expected offline URLError to throw VaultError.breachCheckFailed")
+        } catch let VaultError.breachCheckFailed(detail) {
+            #expect(detail.localizedCaseInsensitiveContains("Offline"))
+            #expect(detail.localizedCaseInsensitiveContains("offline Watchtower"))
+        }
+
+        let timeoutSession = StubErrorURLProtocol.makeSession(error: URLError(.timedOut))
+        let timeoutTransport = URLSessionHIBPTransport(session: timeoutSession)
+        do {
+            _ = try await timeoutTransport.fetchRange(prefix: "5BAA6", addPadding: true)
+            Issue.record("Expected timedOut URLError to throw VaultError.breachCheckFailed")
+        } catch let VaultError.breachCheckFailed(detail) {
+            #expect(detail.localizedCaseInsensitiveContains("Timed out"))
+            #expect(detail.contains("15s"))
+        }
+    }
+}
+
+private final class LockedErrorMap: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Error] = [:]
+
+    func set(_ error: Error, for token: String) {
+        lock.withLock { storage[token] = error }
+    }
+
+    func get(for token: String) -> Error? {
+        lock.withLock { storage[token] }
+    }
+}
+
+private final class StubErrorURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let errors = LockedErrorMap()
+
+    static func makeSession(error: Error) -> URLSession {
+        let token = UUID().uuidString
+        errors.set(error, for: token)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubErrorURLProtocol.self]
+        config.httpAdditionalHeaders = ["X-MacSweep-Test-Token": token]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let token = request.value(forHTTPHeaderField: "X-MacSweep-Test-Token") ?? ""
+        let stubError = Self.errors.get(for: token) ?? URLError(.unknown)
+        client?.urlProtocol(self, didFailWithError: stubError)
+    }
+
+    override func stopLoading() {}
 }

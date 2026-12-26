@@ -25,28 +25,53 @@ struct ScanResultsView: View {
         }
     }
 
+    private var hasActiveFilters: Bool {
+        !searchText.isEmpty || selectedRiskFilter != nil || selectedCategoryFilter != nil
+    }
+
+    private var selectableJunkBytes: UInt64 {
+        allItems.filter(\.isSelectableForTrash).reduce(0) { $0 + $1.sizeBytes }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            filterHeader
+            headerBar
             Divider()
 
             if viewModel.snapshot == nil {
                 ContentUnavailableView {
-                    Label("No System Junk Scan Yet", systemImage: "sparkles")
+                    Label("System Junk", systemImage: "sparkles")
                 } description: {
-                    Text("Scan user caches, broken symlinks, logs, unused languages, and opt-in Xcode artifacts.")
+                    Text("Find user caches, logs, broken links, unused languages, and optional Xcode files.")
                 } actions: {
                     Button("Scan System Junk") {
                         viewModel.scanModule(.systemJunk)
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(CalmTheme.accent)
+                    .disabled(viewModel.isScanning)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CalmTheme.canvas)
             } else if filteredItems.isEmpty {
-                ContentUnavailableView(
-                    "No Matching Items",
-                    systemImage: "line.3.horizontal.decrease.circle",
-                    description: Text("Adjust your filter or opt-in settings to view additional items.")
-                )
+                ContentUnavailableView {
+                    Label("No Matching Items", systemImage: "line.3.horizontal.decrease.circle")
+                } description: {
+                    Text(hasActiveFilters
+                        ? "No items match your current search or filter."
+                        : "No reclaimable system junk was found.")
+                } actions: {
+                    if hasActiveFilters {
+                        Button("Reset Filters") {
+                            searchText = ""
+                            selectedRiskFilter = nil
+                            selectedCategoryFilter = nil
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CalmTheme.canvas)
             } else {
                 List(filteredItems) { item in
                     ScanItemRow(
@@ -65,52 +90,82 @@ struct ScanResultsView: View {
         }
     }
 
-    private var filterHeader: some View {
-        HStack(spacing: 12) {
-            TextField("Filter by exact path, category, or reason...", text: $searchText)
-                .textFieldStyle(.roundedBorder)
-                .frame(maxWidth: 320)
-
-            Picker("Risk", selection: $selectedRiskFilter) {
-                Text("All Risks").tag(RiskBadge?.none)
-                ForEach(RiskBadge.allCases, id: \.self) { badge in
-                    Text(badge.rawValue).tag(RiskBadge?.some(badge))
+    private var headerBar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                AppleIconBadge(systemImage: "sparkles", tint: CalmTheme.accent, size: 30)
+                CalmPageHeader(
+                    title: "System Junk",
+                    subtitle: "Caches, logs, broken links, and optional Xcode build files."
+                )
+                Spacer()
+                if viewModel.snapshot != nil && !allItems.isEmpty {
+                    CalmBadge(
+                        text: "\(filteredItems.count) of \(allItems.count) • \(formattedBytes(selectableJunkBytes))",
+                        tint: CalmTheme.muted
+                    )
                 }
-            }
-            .frame(width: 140)
-
-            Picker("Category", selection: $selectedCategoryFilter) {
-                Text("All Categories").tag(ScanCategory?.none)
-                ForEach([ScanCategory.userCache, .brokenSymlink, .xcodeDerivedData, .xcodeArchive, .unusedLanguage, .logFile], id: \.self) { cat in
-                    Text(cat.displayName).tag(ScanCategory?.some(cat))
+                Button("Scan") {
+                    viewModel.scanModule(.systemJunk)
                 }
+                .disabled(viewModel.isScanning)
             }
-            .frame(width: 180)
 
-            Spacer()
+            HStack(spacing: 10) {
+                TextField("Search path, category, or reason", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 300)
 
-            Button("Select Safe Only") {
-                viewModel.selectSafeJunkOnly()
+                Picker("Risk", selection: $selectedRiskFilter) {
+                    Text("All Risks").tag(RiskBadge?.none)
+                    ForEach(RiskBadge.allCases, id: \.self) { badge in
+                        Text(badge.rawValue).tag(RiskBadge?.some(badge))
+                    }
+                }
+                .labelsHidden()
+                .accessibilityLabel("Filter by Risk")
+                .frame(width: 120)
+
+                Picker("Category", selection: $selectedCategoryFilter) {
+                    Text("All Categories").tag(ScanCategory?.none)
+                    ForEach(
+                        [ScanCategory.userCache, .brokenSymlink, .xcodeDerivedData, .xcodeArchive, .unusedLanguage, .logFile],
+                        id: \.self
+                    ) { cat in
+                        Text(cat.displayName).tag(ScanCategory?.some(cat))
+                    }
+                }
+                .labelsHidden()
+                .accessibilityLabel("Filter by Category")
+                .frame(width: 165)
+
+                Spacer()
+
+                Button("Select Safe Only") {
+                    viewModel.selectSafeJunkOnly()
+                }
+                .disabled(allItems.isEmpty)
+
+                Button("Clear") {
+                    viewModel.clearSelection()
+                }
+                .disabled(viewModel.selectedItemIDs.isEmpty)
             }
-            .disabled(allItems.isEmpty)
-
-            Button("Clear") {
-                viewModel.clearSelection()
-            }
-            .disabled(viewModel.selectedItemIDs.isEmpty)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+        .background(.bar)
     }
 
     private var actionFooter: some View {
-        HStack {
+        let count = viewModel.selectedItems.count
+        return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(viewModel.selectedItems.count) item(s) selected • \(ByteCountFormatter.string(fromByteCount: Int64(min(viewModel.selectedTotalBytes, UInt64(Int64.max))), countStyle: .file))")
-                    .font(.callout)
-                    .fontWeight(.medium)
-                Text("Protected items are locked by the Safety Engine. All actions require Dry-Run Preview first.")
-                    .font(.caption)
+                Text("\(count) \(count == 1 ? "item" : "items") selected • \(formattedBytes(viewModel.selectedTotalBytes))")
+                    .font(CalmTheme.Typography.rowTitle.monospacedDigit())
+                    .foregroundStyle(.primary)
+                Text("Protected items stay locked. Review a dry-run preview before moving anything to Trash.")
+                    .font(CalmTheme.Typography.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -120,11 +175,19 @@ struct ScanResultsView: View {
                 Label("Dry-Run Preview...", systemImage: "eye")
             }
             .buttonStyle(.borderedProminent)
+            .tint(CalmTheme.accent)
             .disabled(viewModel.selectedItems.isEmpty || viewModel.isExecuting)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .background(.bar)
+    }
+
+    private func formattedBytes(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(
+            fromByteCount: Int64(min(bytes, UInt64(Int64.max))),
+            countStyle: .file
+        )
     }
 }
 
@@ -144,7 +207,7 @@ struct ScanItemRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 12) {
             Toggle(isOn: Binding(
                 get: { isSelected },
                 set: { _ in onToggle() }
@@ -152,43 +215,48 @@ struct ScanItemRow: View {
                 EmptyView()
             }
             .toggleStyle(.checkbox)
+            .labelsHidden()
             .disabled(!item.isSelectableForTrash)
-            .padding(.top, 3)
+            .padding(.top, 4)
+            .accessibilityLabel("Select \(item.displayName)")
 
-            FileIconView(path: item.path, size: 26)
+            FileIconView(path: item.path, size: 28)
                 .padding(.top, 1)
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .center, spacing: 8) {
                     Text(item.displayName)
-                        .font(.headline)
-                    Text(item.category.displayName)
-                        .font(.caption2)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.quaternary, in: Capsule())
+                        .font(CalmTheme.Typography.rowTitle)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    CalmBadge(text: item.category.displayName, tint: CalmTheme.muted)
                     RiskBadgePill(badge: item.riskBadge)
-                    Spacer()
+
+                    Spacer(minLength: 8)
+
                     if let runningID = lockedRunningBundleID, let onQuitRunningApp {
                         Button("Quit App to Unlock") {
                             onQuitRunningApp(runningID)
                         }
                         .controlSize(.small)
                         .buttonStyle(.bordered)
+                        .tint(CalmTheme.alert)
                     }
+
                     Text(item.formattedSize)
-                        .font(.callout.monospacedDigit())
-                        .fontWeight(.semibold)
+                        .font(CalmTheme.Typography.rowTitle.monospacedDigit())
+                        .foregroundStyle(.primary)
                 }
 
                 Text(item.path)
-                    .font(.caption.monospaced())
+                    .font(CalmTheme.Typography.mono)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
 
                 Text(item.reason)
-                    .font(.caption)
-                    .foregroundStyle(item.riskBadge == .protected ? .red : .primary)
+                    .font(CalmTheme.Typography.caption)
+                    .foregroundStyle(item.riskBadge == .protected ? CalmTheme.alert : .secondary)
             }
 
             Menu {
@@ -196,11 +264,14 @@ struct ScanItemRow: View {
                 Button("Copy Exact Path", action: onCopyPath)
             } label: {
                 Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(.secondary)
             }
             .menuStyle(.borderlessButton)
-            .frame(width: 24)
+            .frame(width: 24, height: 24)
+            .accessibilityLabel("Actions for \(item.displayName)")
         }
-        .padding(.vertical, 4)
-        .opacity(item.isSelectableForTrash ? 1.0 : 0.76)
+        .padding(.vertical, 6)
+        .opacity(item.isSelectableForTrash ? 1.0 : 0.78)
     }
 }

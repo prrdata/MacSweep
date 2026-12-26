@@ -185,6 +185,7 @@ public struct ExecutionReport: Sendable, Equatable {
     public let finishedAt: Date
     public let results: [ItemExecutionResult]
     public let wasCancelled: Bool
+    public let auditWarnings: [String]
 
     public var eligibleCount: Int {
         results.filter { $0.status == .previewEligible }.count
@@ -214,7 +215,8 @@ public struct ExecutionReport: Sendable, Equatable {
         startedAt: Date,
         finishedAt: Date,
         results: [ItemExecutionResult],
-        wasCancelled: Bool
+        wasCancelled: Bool,
+        auditWarnings: [String] = []
     ) {
         self.sessionID = sessionID
         self.mode = mode
@@ -222,6 +224,7 @@ public struct ExecutionReport: Sendable, Equatable {
         self.finishedAt = finishedAt
         self.results = results
         self.wasCancelled = wasCancelled
+        self.auditWarnings = auditWarnings
     }
 }
 

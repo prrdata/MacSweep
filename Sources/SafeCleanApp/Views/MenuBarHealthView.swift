@@ -10,47 +10,64 @@ struct MenuBarHealthView: View {
 
     var body: some View {
         let health = viewModel.systemHealth
+        let diskTint: Color = health.diskUsedFraction > 0.85
+            ? CalmTheme.alert
+            : (health.diskUsedFraction > 0.70 ? CalmTheme.caution : CalmTheme.accent)
+        let memoryTint: Color = health.memoryUsedFraction > 0.90
+            ? CalmTheme.alert
+            : (health.memoryUsedFraction > 0.80 ? CalmTheme.caution : CalmTheme.accent)
+        let thermalTint: Color = health.thermalStateLabel.lowercased() == "nominal"
+            ? CalmTheme.muted
+            : CalmTheme.caution
+
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("MacSweep v4.0", systemImage: "shield.lefthalf.filled")
-                    .font(.headline)
+            HStack(spacing: 8) {
+                AppleIconBadge(systemImage: "shield.lefthalf.filled", tint: CalmTheme.accent, size: 24)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("MacSweep")
+                        .font(CalmTheme.Typography.rowTitle)
+                        .foregroundStyle(.primary)
+                    Text("v4.1")
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.tertiary)
+                }
                 Spacer()
-                Text(health.thermalStateLabel)
-                    .font(.caption2)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(Color.teal.opacity(0.15), in: Capsule())
+                CalmBadge(text: health.thermalStateLabel, tint: thermalTint)
             }
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Label("APFS Storage", systemImage: "internaldrive")
-                        .font(.caption).fontWeight(.semibold)
+                        .font(CalmTheme.Typography.caption)
+                        .fontWeight(.medium)
+                        .foregroundStyle(.primary)
                     Spacer()
                     Text("\(fmt(health.importantAvailableDiskBytes)) free")
-                        .font(.caption.monospacedDigit())
+                        .font(CalmTheme.Typography.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                ProgressView(value: health.diskUsedFraction)
-                    .tint(health.diskUsedFraction > 0.85 ? .red : .blue)
+                MenuBarUsageBar(fraction: health.diskUsedFraction, tint: diskTint)
                 if health.purgeableEstimateBytes > 0 {
                     Text("Includes ~\(fmt(health.purgeableEstimateBytes)) macOS purgeable")
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.tertiary)
                 }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Label("Memory", systemImage: "memorychip")
-                        .font(.caption).fontWeight(.semibold)
+                        .font(CalmTheme.Typography.caption)
+                        .fontWeight(.medium)
+                        .foregroundStyle(.primary)
                     Spacer()
                     Text("\(fmt(health.activeMemoryBytes)) / \(fmt(health.physicalMemoryBytes))")
-                        .font(.caption.monospacedDigit())
+                        .font(CalmTheme.Typography.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                ProgressView(value: health.memoryUsedFraction)
-                    .tint(health.memoryUsedFraction > 0.85 ? .orange : .teal)
+                MenuBarUsageBar(fraction: health.memoryUsedFraction, tint: memoryTint)
             }
 
             if let battery = health.batteryPercent {
@@ -59,10 +76,12 @@ struct MenuBarHealthView: View {
                         "Battery: \(battery)%\(health.isCharging ? " (Charging)" : "")",
                         systemImage: health.isCharging ? "battery.100.bolt" : "battery.75"
                     )
-                    .font(.caption)
+                    .font(CalmTheme.Typography.caption)
+                    .foregroundStyle(.primary)
                     Spacer()
                     Text("\(health.processorCount) CPU cores")
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -72,7 +91,8 @@ struct MenuBarHealthView: View {
                 get: { viewModel.trashWatcherEnabled },
                 set: { viewModel.setTrashWatcherEnabled($0) }
             ))
-            .font(.caption)
+            .font(CalmTheme.Typography.caption)
+            .tint(CalmTheme.accent)
 
             HStack(spacing: 8) {
                 Button {
@@ -83,6 +103,7 @@ struct MenuBarHealthView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(CalmTheme.accent)
                 .controlSize(.small)
 
                 Button {
@@ -91,6 +112,7 @@ struct MenuBarHealthView: View {
                     Text("Open App")
                         .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(.bordered)
                 .controlSize(.small)
             }
 
@@ -98,19 +120,20 @@ struct MenuBarHealthView: View {
                 Button("Refresh Stats") {
                     viewModel.refreshSystemHealth()
                 }
-                .buttonStyle(.link)
-                .font(.caption2)
+                .buttonStyle(.plain)
+                .font(CalmTheme.Typography.caption)
+                .foregroundStyle(CalmTheme.accent)
                 Spacer()
                 Button("Quit MacSweep") {
                     NSApp.terminate(nil)
                 }
-                .buttonStyle(.link)
-                .font(.caption2)
+                .buttonStyle(.plain)
+                .font(CalmTheme.Typography.caption)
                 .foregroundStyle(.secondary)
             }
         }
         .padding(14)
-        .frame(width: 290)
+        .frame(width: 296)
         .onAppear {
             viewModel.refreshSystemHealth()
         }
@@ -123,5 +146,29 @@ struct MenuBarHealthView: View {
 
     private func fmt(_ bytes: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .file)
+    }
+}
+
+private struct MenuBarUsageBar: View {
+    let fraction: Double
+    let tint: Color
+
+    private var clamped: Double {
+        min(max(fraction, 0), 1)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.08))
+                Capsule()
+                    .fill(tint)
+                    .frame(width: max(clamped > 0 ? 5 : 0, geo.size.width * clamped))
+            }
+        }
+        .frame(height: 6)
+        .accessibilityElement(children: .ignore)
+        .accessibilityValue("\(Int((clamped * 100).rounded())) percent")
     }
 }

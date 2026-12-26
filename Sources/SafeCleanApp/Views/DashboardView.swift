@@ -8,279 +8,291 @@ struct DashboardView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                heroCard
-                systemHealthCard
-                summaryGrid
-                safetyPostureCard
-                scanOptionsCard
-                sandboxDemoCard
+                heroHeader
+                systemHealthSection
+                summarySection
+                safetyPrivacySection
+                sandboxRow
             }
             .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .background(CalmTheme.canvas)
     }
 
-    private var heroCard: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 16)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.08, green: 0.16, blue: 0.36),
-                            Color(red: 0.09, green: 0.34, blue: 0.54),
-                            Color(red: 0.07, green: 0.54, blue: 0.56),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-
-            HStack(spacing: 24) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "shield.lefthalf.filled")
-                            .font(.title2)
-                            .foregroundStyle(.mint)
-                        Text("MacSweep v4.0 — Smart Care & Vault")
-                            .font(.title)
-                            .fontWeight(.bold)
-                            .foregroundStyle(.white)
+    private var heroHeader: some View {
+        CalmCard(padding: 20, surfaceColor: CalmTheme.surface) {
+            HStack(alignment: .center, spacing: 24) {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 10) {
+                            AppleIconBadge(systemImage: "shield.lefthalf.filled", tint: CalmTheme.accent, size: 32)
+                            Text("MacSweep")
+                                .font(CalmTheme.Typography.pageTitle)
+                                .foregroundStyle(.primary)
+                        }
+                        Text("Keep your Mac clean, organized, and private.")
+                            .font(CalmTheme.Typography.body)
+                            .foregroundStyle(.secondary)
                     }
-                    Text("Kernel-speed APFS scanner, Apple Vision photo clustering, cryptographic signature auditing, 2SKD+AES-256-GCM+RSA-4096 Password Vault & Watchtower, Dry-Run diffs, and SHA-256 Undo.")
-                        .font(.callout)
-                        .foregroundStyle(.white.opacity(0.86))
-                        .fixedSize(horizontal: false, vertical: true)
 
                     HStack(spacing: 10) {
                         Button {
                             viewModel.startSmartScan()
                         } label: {
-                            Label("Fast Smart Care Scan", systemImage: "sparkles")
-                                .fontWeight(.semibold)
+                            Label("Smart Scan", systemImage: "sparkles")
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(.mint)
-                        .foregroundStyle(.black)
+                        .tint(CalmTheme.accent)
                         .controlSize(.large)
                         .disabled(viewModel.isScanning)
 
                         Button {
                             viewModel.startFullScan()
                         } label: {
-                            Label("Deep Full Sweep (All 12 Modules)", systemImage: "magnifyingglass.circle")
+                            Label("Full Scan", systemImage: "magnifyingglass")
                         }
                         .buttonStyle(.bordered)
-                        .tint(.white)
                         .controlSize(.large)
                         .disabled(viewModel.isScanning)
                     }
-                    .padding(.top, 4)
                 }
 
-                Spacer()
+                Spacer(minLength: 16)
 
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text("RECLAIMABLE ESTIMATE")
-                        .font(.caption2).fontWeight(.bold)
-                        .foregroundStyle(.white.opacity(0.75))
+                    Text("Reclaimable")
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
                     Text(formattedBytes(viewModel.snapshot?.totalReclaimableEstimateBytes ?? 0))
-                        .font(.system(size: 36, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
+                        .font(CalmTheme.Typography.heroMetric.monospacedDigit())
+                        .foregroundStyle(.primary)
                     if let snap = viewModel.snapshot {
                         Text("\(snap.protectedItemCount) protected items locked")
-                            .font(.caption)
-                            .foregroundStyle(.mint.opacity(0.95))
+                            .font(CalmTheme.Typography.caption)
+                            .foregroundStyle(CalmTheme.safe)
                     } else {
                         Text("Ready for read-only scan")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.75))
+                            .font(CalmTheme.Typography.caption)
+                            .foregroundStyle(.tertiary)
                     }
                 }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(
+                    "Reclaimable estimate: \(formattedBytes(viewModel.snapshot?.totalReclaimableEstimateBytes ?? 0))"
+                )
             }
-            .padding(22)
         }
     }
 
-    private var systemHealthCard: some View {
+    private var systemHealthSection: some View {
         let health = viewModel.systemHealth
-        return GroupBox {
-            HStack(spacing: 24) {
-                VStack(alignment: .leading, spacing: 6) {
+        let diskTint: Color = health.diskUsedFraction > 0.85
+            ? CalmTheme.alert
+            : (health.diskUsedFraction > 0.70 ? CalmTheme.caution : CalmTheme.accent)
+        let memoryTint: Color = health.memoryUsedFraction > 0.90
+            ? CalmTheme.alert
+            : (health.memoryUsedFraction > 0.80 ? CalmTheme.caution : CalmTheme.accent)
+
+        return AppleGroupedSection(title: "System Health", trailingText: health.osVersionString) {
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 7) {
                     HStack {
-                        Label("Macintosh HD (APFS)", systemImage: "internaldrive.fill")
-                            .font(.callout).fontWeight(.semibold)
+                        Label("Macintosh HD", systemImage: "internaldrive")
+                            .font(CalmTheme.Typography.rowTitle)
+                            .foregroundStyle(.primary)
                         Spacer()
                         Text("\(formattedBytes(health.usedDiskBytes)) / \(formattedBytes(health.totalDiskBytes))")
-                            .font(.caption.monospacedDigit())
+                            .font(CalmTheme.Typography.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    ProgressView(value: health.diskUsedFraction)
-                        .tint(health.diskUsedFraction > 0.85 ? .red : (health.diskUsedFraction > 0.7 ? .orange : .blue))
-                    HStack {
-                        Text("Available: \(formattedBytes(health.importantAvailableDiskBytes))")
-                            .font(.caption2).foregroundStyle(.secondary)
+
+                    AppleUsageBar(fraction: health.diskUsedFraction, tint: diskTint)
+
+                    HStack(spacing: 6) {
+                        Text("\(formattedBytes(health.importantAvailableDiskBytes)) available")
+                            .font(CalmTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
                         if health.purgeableEstimateBytes > 0 {
-                            Text("• Purgeable: ~\(formattedBytes(health.purgeableEstimateBytes))")
-                                .font(.caption2).foregroundStyle(.secondary)
+                            Text("· ~\(formattedBytes(health.purgeableEstimateBytes)) purgeable")
+                                .font(CalmTheme.Typography.caption)
+                                .foregroundStyle(.tertiary)
                         }
                     }
                 }
 
-                Divider().frame(height: 48)
+                Divider()
+                    .frame(height: 50)
 
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 7) {
                     HStack {
                         Label("Memory", systemImage: "memorychip")
-                            .font(.callout).fontWeight(.semibold)
+                            .font(CalmTheme.Typography.rowTitle)
+                            .foregroundStyle(.primary)
                         Spacer()
-                        Text("\(health.processorCount) cores • \(health.thermalStateLabel)")
-                            .font(.caption)
+                        Text("\(health.processorCount) cores · \(health.thermalStateLabel)")
+                            .font(CalmTheme.Typography.caption)
                             .foregroundStyle(.secondary)
                     }
-                    ProgressView(value: health.memoryUsedFraction)
-                        .tint(health.memoryUsedFraction > 0.85 ? .orange : .teal)
-                    Text("\(formattedBytes(health.activeMemoryBytes)) active / \(formattedBytes(health.physicalMemoryBytes)) RAM")
-                        .font(.caption2.monospacedDigit())
+
+                    AppleUsageBar(fraction: health.memoryUsedFraction, tint: memoryTint)
+
+                    Text("\(formattedBytes(health.activeMemoryBytes)) active of \(formattedBytes(health.physicalMemoryBytes))")
+                        .font(CalmTheme.Typography.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: 270)
+                .frame(maxWidth: 280)
 
                 if let battery = health.batteryPercent {
-                    Divider().frame(height: 48)
+                    Divider()
+                        .frame(height: 50)
+
                     VStack(alignment: .leading, spacing: 4) {
                         Label("Battery", systemImage: health.isCharging ? "battery.100.bolt" : "battery.75")
-                            .font(.callout).fontWeight(.semibold)
+                            .font(CalmTheme.Typography.rowTitle)
+                            .foregroundStyle(.primary)
                         Text("\(battery)%")
-                            .font(.title2).fontWeight(.bold)
+                            .font(CalmTheme.Typography.cardMetric.monospacedDigit())
+                            .foregroundStyle(battery <= 20 && !health.isCharging ? CalmTheme.alert : Color.primary)
                         Text(health.isCharging ? "Charging" : "On Battery")
-                            .font(.caption2).foregroundStyle(.secondary)
+                            .font(CalmTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
                     }
                     .frame(width: 96, alignment: .leading)
                 }
             }
-            .padding(6)
-        } label: {
-            HStack {
-                Label("Local System Telemetry (100% Offline • Menu Bar Active)", systemImage: "waveform.path.ecg")
-                    .font(.headline)
-                Spacer()
-                Text(health.osVersionString)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+        }
+    }
+
+    private var summarySection: some View {
+        let cachesBytes = (viewModel.snapshot?.systemJunk.items.filter(\.isSelectableForTrash).reduce(0) { $0 + $1.sizeBytes } ?? 0)
+            + (viewModel.snapshot?.developerCaches.totalSelectableBytes ?? 0)
+            + (viewModel.snapshot?.appSafeCaches.totalSelectableBytes ?? 0)
+        let suspiciousCount = viewModel.snapshot?.securityAudit.suspiciousCount ?? 0
+        let compromisedCount = viewModel.vaultViewModel.watchtowerSummary?.compromisedCount ?? 0
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Overview")
+                .font(CalmTheme.Typography.sectionHeader)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 340), spacing: 12)], spacing: 12) {
+                MetricCardButton(
+                    title: "System, Dev & App Caches",
+                    value: formattedBytes(cachesBytes),
+                    subtitle: "Session-safe caches & logs",
+                    systemImage: "sparkles",
+                    tint: CalmTheme.accent
+                ) { viewModel.selectedSection = .devAndAppCaches }
+
+                MetricCardButton(
+                    title: "Heavy Storage & Backups",
+                    value: formattedBytes(viewModel.snapshot?.heavyStorage.totalSelectableBytes ?? 0),
+                    subtitle: "\(viewModel.snapshot?.heavyStorage.items.count ?? 0) item(s) · \(viewModel.snapshot?.heavyStorage.localSnapshots.count ?? 0) APFS snapshots",
+                    systemImage: "externaldrive.badge.timemachine",
+                    tint: CalmTheme.muted
+                ) { viewModel.selectedSection = .heavyStorage }
+
+                MetricCardButton(
+                    title: "Exact Duplicates",
+                    value: formattedBytes(viewModel.snapshot?.duplicates.totalReclaimableBytes ?? 0),
+                    subtitle: "\(viewModel.snapshot?.duplicates.groups.count ?? 0) SHA-256 verified groups",
+                    systemImage: "doc.on.doc",
+                    tint: CalmTheme.muted
+                ) { viewModel.selectedSection = .duplicates }
+
+                MetricCardButton(
+                    title: "Similar Photos",
+                    value: formattedBytes(viewModel.snapshot?.similarPhotos.totalReclaimableBytes ?? 0),
+                    subtitle: "\(viewModel.snapshot?.similarPhotos.groups.count ?? 0) Vision clusters",
+                    systemImage: "photo.stack",
+                    tint: CalmTheme.muted
+                ) { viewModel.selectedSection = .similarPhotos }
+
+                MetricCardButton(
+                    title: "Persistence Security",
+                    value: "\(viewModel.snapshot?.securityAudit.items.count ?? 0)",
+                    subtitle: "\(suspiciousCount) review · \(viewModel.snapshot?.securityAudit.orphanedCount ?? 0) orphaned",
+                    systemImage: "checkmark.shield",
+                    tint: suspiciousCount > 0 ? CalmTheme.caution : CalmTheme.muted
+                ) { viewModel.selectedSection = .securityAudit }
+
+                MetricCardButton(
+                    title: "Password Vault",
+                    value: viewModel.vaultViewModel.isUnlocked
+                        ? "\(viewModel.vaultViewModel.watchtowerSummary?.overallScore ?? 100)/100"
+                        : (viewModel.vaultViewModel.isInitialized ? "Locked" : "Set Up"),
+                    subtitle: viewModel.vaultViewModel.isUnlocked
+                        ? "\(compromisedCount) compromised · \(viewModel.vaultViewModel.items.count) logins"
+                        : "AES-256-GCM · Watchtower",
+                    systemImage: "key.viewfinder",
+                    tint: compromisedCount > 0 ? CalmTheme.alert : CalmTheme.accent
+                ) { viewModel.selectedSection = .passwordVault }
+
+                MetricCardButton(
+                    title: "Orphaned Leftovers",
+                    value: "\(viewModel.snapshot?.orphanedLeftovers.items.count ?? 0)",
+                    subtitle: formattedBytes(viewModel.snapshot?.orphanedLeftovers.totalSelectableBytes ?? 0),
+                    systemImage: "tray.and.arrow.up",
+                    tint: CalmTheme.muted
+                ) { viewModel.selectedSection = .orphanedLeftovers }
             }
         }
     }
 
-    private var summaryGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 195), spacing: 14)], spacing: 14) {
-            MetricCard(
-                title: "System, Dev & App Caches",
-                value: formattedBytes(
-                    (viewModel.snapshot?.systemJunk.items.filter(\.isSelectableForTrash).reduce(0) { $0 + $1.sizeBytes } ?? 0)
-                        + (viewModel.snapshot?.developerCaches.totalSelectableBytes ?? 0)
-                        + (viewModel.snapshot?.appSafeCaches.totalSelectableBytes ?? 0)
-                ),
-                subtitle: "Session-safe caches & logs",
-                systemImage: "sparkles",
-                tint: .blue
-            )
-            .onTapGesture { viewModel.selectedSection = .devAndAppCaches }
+    private var safetyPrivacySection: some View {
+        let chainIsValid = viewModel.chainVerification?.isValid ?? true
 
-            MetricCard(
-                title: "Heavy Storage & Backups",
-                value: formattedBytes(viewModel.snapshot?.heavyStorage.totalSelectableBytes ?? 0),
-                subtitle: "\(viewModel.snapshot?.heavyStorage.items.count ?? 0) item(s) • \(viewModel.snapshot?.heavyStorage.localSnapshots.count ?? 0) APFS snapshots",
-                systemImage: "externaldrive.badge.timemachine",
-                tint: .indigo
-            )
-            .onTapGesture { viewModel.selectedSection = .heavyStorage }
-
-            MetricCard(
-                title: "Exact Duplicates",
-                value: formattedBytes(viewModel.snapshot?.duplicates.totalReclaimableBytes ?? 0),
-                subtitle: "\(viewModel.snapshot?.duplicates.groups.count ?? 0) SHA-256 verified groups",
-                systemImage: "doc.on.doc",
-                tint: .purple
-            )
-            .onTapGesture { viewModel.selectedSection = .duplicates }
-
-            MetricCard(
-                title: "Similar Photos (Vision)",
-                value: formattedBytes(viewModel.snapshot?.similarPhotos.totalReclaimableBytes ?? 0),
-                subtitle: "\(viewModel.snapshot?.similarPhotos.groups.count ?? 0) Neural Engine clusters",
-                systemImage: "photo.stack",
-                tint: .pink
-            )
-            .onTapGesture { viewModel.selectedSection = .similarPhotos }
-
-            MetricCard(
-                title: "Persistence Security",
-                value: "\(viewModel.snapshot?.securityAudit.items.count ?? 0)",
-                subtitle: "\(viewModel.snapshot?.securityAudit.suspiciousCount ?? 0) review • \(viewModel.snapshot?.securityAudit.orphanedCount ?? 0) orphaned",
-                systemImage: "checkmark.shield",
-                tint: (viewModel.snapshot?.securityAudit.suspiciousCount ?? 0) > 0 ? .orange : .teal
-            )
-            .onTapGesture { viewModel.selectedSection = .securityAudit }
-
-            MetricCard(
-                title: "Password Vault & Watchtower",
-                value: viewModel.vaultViewModel.isUnlocked
-                    ? "\(viewModel.vaultViewModel.watchtowerSummary?.overallScore ?? 100)/100"
-                    : (viewModel.vaultViewModel.isInitialized ? "Locked" : "Setup"),
-                subtitle: viewModel.vaultViewModel.isUnlocked
-                    ? "\(viewModel.vaultViewModel.watchtowerSummary?.compromisedCount ?? 0) compromised • \(viewModel.vaultViewModel.items.count) logins"
-                    : "2SKD + AES-256-GCM + RSA-4096",
-                systemImage: "key.viewfinder",
-                tint: .teal
-            )
-            .onTapGesture { viewModel.selectedSection = .passwordVault }
-
-            MetricCard(
-                title: "Orphaned Leftovers",
-                value: "\(viewModel.snapshot?.orphanedLeftovers.items.count ?? 0)",
-                subtitle: formattedBytes(viewModel.snapshot?.orphanedLeftovers.totalSelectableBytes ?? 0),
-                systemImage: "tray.and.arrow.up",
-                tint: .orange
-            )
-            .onTapGesture { viewModel.selectedSection = .orphanedLeftovers }
-        }
-    }
-
-    private var safetyPostureCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    pill("DRY-RUN DEFAULT", icon: "eye.fill", color: .blue)
-                    pill("TRASH-ONLY", icon: "trash.circle.fill", color: .green)
-                    pill("SESSION-AUTH GUARD", icon: "key.slash.fill", color: .indigo)
-                    pill("TOCTOU + O_NOFOLLOW", icon: "lock.shield.fill", color: .purple)
-                    if let chain = viewModel.chainVerification {
-                        pill(
-                            chain.isValid ? "AUDIT CHAIN VALID (\(chain.recordCount))" : "AUDIT CHAIN ALERT",
-                            icon: chain.isValid ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
-                            color: chain.isValid ? .teal : .red
-                        )
+        return AppleGroupedSection(title: "Safety & Privacy") {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    AppleIconBadge(
+                        systemImage: chainIsValid ? "checkmark.shield" : "exclamationmark.shield",
+                        tint: chainIsValid ? CalmTheme.safe : CalmTheme.alert,
+                        size: 28
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Dry-Run first · Trash only · Signed audit log")
+                            .font(CalmTheme.Typography.rowTitle)
+                            .foregroundStyle(.primary)
+                        Text("System paths, Keychains, browser sessions, running apps, and escaping symlinks stay locked.")
+                            .font(CalmTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    if let chain = viewModel.chainVerification {
+                        CalmBadge(
+                            text: chain.isValid ? "Audit Valid (\(chain.recordCount))" : "Audit Alert",
+                            systemImage: chain.isValid ? "checkmark.seal" : "exclamationmark.triangle",
+                            tint: chain.isValid ? CalmTheme.safe : CalmTheme.alert
+                        )
+                    }
                 }
 
                 Divider()
 
-                HStack {
-                    Image(systemName: viewModel.hasFullDiskAccess ? "checkmark.circle.fill" : "exclamationmark.shield")
-                        .foregroundStyle(viewModel.hasFullDiskAccess ? .green : .orange)
+                HStack(spacing: 12) {
+                    AppleIconBadge(
+                        systemImage: viewModel.hasFullDiskAccess ? "checkmark.circle" : "lock.shield",
+                        tint: viewModel.hasFullDiskAccess ? CalmTheme.safe : CalmTheme.caution,
+                        size: 28
+                    )
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(viewModel.hasFullDiskAccess
-                             ? "Full Disk Access: Granted (Still Strictly Bounded by Hard Blocklist)"
-                             : "Standard User Permissions (TCC-Protected Folders Degrade Gracefully)")
-                            .font(.callout).fontWeight(.medium)
-                        Text("Hard-blocked: /System, /usr, /bin, /sbin, /private/var/db, SIP, Keychains, Cookies/Local Storage/IndexedDB, running apps, signed .lproj, and escaping symlinks.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text(viewModel.hasFullDiskAccess ? "Full Disk Access Granted" : "Standard User Permissions")
+                            .font(CalmTheme.Typography.rowTitle)
+                            .foregroundStyle(.primary)
+                        Text(
+                            viewModel.hasFullDiskAccess
+                                ? "Scans remain strictly bounded by the safety blocklist."
+                                : "TCC-protected folders degrade gracefully without interrupting scans."
+                        )
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
                     }
                     Spacer()
                     if !viewModel.hasFullDiskAccess {
-                        Button("Open Privacy Settings") {
+                        Button("Privacy Settings…") {
                             viewModel.openFullDiskAccessSettings()
                         }
                         .controlSize(.small)
@@ -290,44 +302,55 @@ struct DashboardView: View {
                     }
                     .controlSize(.small)
                 }
-            }
-            .padding(6)
-        } label: {
-            Label("Active Safety Invariants", systemImage: "shield.checkered")
-                .font(.headline)
-        }
-    }
 
-    private var scanOptionsCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                Toggle("Include Xcode DerivedData (Opt-In)", isOn: $viewModel.includeXcodeDerivedData)
-                Toggle("Include Xcode Archives / dSYMs (Opt-In)", isOn: $viewModel.includeXcodeArchives)
-                Toggle("Include Xcode iOS DeviceSupport & SwiftUI Previews (Opt-In)", isOn: $viewModel.includeXcodeDeviceSupport)
                 Divider()
-                Toggle("Watch ~/.Trash for Uninstalled .app Bundles (Suggest Leftover Cleanup)", isOn: Binding(
-                    get: { viewModel.trashWatcherEnabled },
-                    set: { viewModel.setTrashWatcherEnabled($0) }
-                ))
+
+                HStack(spacing: 12) {
+                    AppleIconBadge(systemImage: "slider.horizontal.3", tint: CalmTheme.muted, size: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Scan & Watcher Preferences")
+                            .font(CalmTheme.Typography.rowTitle)
+                            .foregroundStyle(.primary)
+                        Text("Thresholds, path exclusions, Xcode opt-ins, and ~/.Trash watcher live in Settings.")
+                            .font(CalmTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    SettingsLink {
+                        Label("Scan Preferences…", systemImage: "slider.horizontal.3")
+                    }
+                    .controlSize(.small)
+                }
             }
-            .padding(6)
-        } label: {
-            Label("Opt-In Developer & Watcher Settings", systemImage: "slider.horizontal.3")
-                .font(.headline)
         }
     }
 
-    private var sandboxDemoCard: some View {
-        GroupBox {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(viewModel.workspaceMode.isSandboxDemo
-                         ? "Currently inspecting an isolated temp-dir sandbox fixture (zero impact on real ~/)."
-                         : "Test every v3.0 feature (Vision Similar Photos, Heavy Storage, Quit-to-Unlock, Space Lens, Security Audit, Dry-Run, Undo) with zero risk to your real Mac.")
-                        .font(.callout).fontWeight(.medium)
+    private var sandboxRow: some View {
+        CalmCard(padding: 14, surfaceColor: CalmTheme.surface) {
+            HStack(spacing: 12) {
+                AppleIconBadge(
+                    systemImage: "testtube.2",
+                    tint: viewModel.workspaceMode.isSandboxDemo ? CalmTheme.accent : CalmTheme.muted,
+                    size: 28
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(
+                        viewModel.workspaceMode.isSandboxDemo
+                            ? "Safe Demo Sandbox Active"
+                            : "Safe Demo Sandbox"
+                    )
+                    .font(CalmTheme.Typography.rowTitle)
+                    .foregroundStyle(.primary)
+
                     if case .sandboxDemo(let root) = viewModel.workspaceMode {
                         Text(root.path)
-                            .font(.caption.monospaced())
+                            .font(CalmTheme.Typography.mono)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text("Try every scan, Dry-Run diff, and Undo flow in an isolated temporary folder.")
+                            .font(CalmTheme.Typography.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -336,25 +359,15 @@ struct DashboardView: View {
                     Button("Return to Live Home") {
                         viewModel.switchToLiveUserHome()
                     }
+                    .controlSize(.small)
                 } else {
-                    Button("Launch Safe Demo Sandbox") {
+                    Button("Launch Demo Sandbox") {
                         viewModel.switchToSandboxDemo()
                     }
+                    .controlSize(.small)
                 }
             }
-            .padding(6)
-        } label: {
-            Label("Safe Verification Sandbox", systemImage: "testtube.2")
-                .font(.headline)
         }
-    }
-
-    private func pill(_ title: String, icon: String, color: Color) -> some View {
-        Label(title, systemImage: icon)
-            .font(.caption2).fontWeight(.bold)
-            .foregroundStyle(color)
-            .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(color.opacity(0.14), in: Capsule())
     }
 
     private func formattedBytes(_ bytes: UInt64) -> String {
@@ -362,32 +375,86 @@ struct DashboardView: View {
     }
 }
 
-private struct MetricCard: View {
+private struct AppleUsageBar: View {
+    let fraction: Double
+    let tint: Color
+
+    private var clamped: Double {
+        min(max(fraction, 0), 1)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.08))
+                Capsule()
+                    .fill(tint)
+                    .frame(width: max(clamped > 0 ? 6 : 0, geo.size.width * clamped))
+            }
+        }
+        .frame(height: 7)
+        .accessibilityElement(children: .ignore)
+        .accessibilityValue("\(Int((clamped * 100).rounded())) percent")
+    }
+}
+
+private struct MetricCardButton: View {
     let title: String
     let value: String
     let subtitle: String
     let systemImage: String
     let tint: Color
+    let action: () -> Void
+
+    @State private var isHovered = false
 
     var body: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Image(systemName: systemImage)
-                        .foregroundStyle(tint)
-                    Text(title)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center) {
+                    AppleIconBadge(systemImage: systemImage, tint: tint, size: 28)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.primary.opacity(isHovered ? 0.45 : 0.22))
+                        .accessibilityHidden(true)
                 }
-                Text(value)
-                    .font(.title2)
-                    .fontWeight(.bold)
-                Text(subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(value)
+                        .font(CalmTheme.Typography.cardMetric.monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(title)
+                        .font(CalmTheme.Typography.rowTitle)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
+            .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(4)
+            .background(
+                CalmTheme.surface,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        isHovered ? CalmTheme.accent.opacity(0.28) : CalmTheme.border,
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title): \(value). \(subtitle)")
+        .accessibilityHint("Opens \(title)")
     }
 }

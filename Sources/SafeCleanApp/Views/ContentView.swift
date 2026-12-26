@@ -35,28 +35,35 @@ struct ContentView: View {
             .safeAreaInset(edge: .bottom) {
                 VStack(alignment: .leading, spacing: 6) {
                     Divider()
-                    HStack(spacing: 6) {
+                    HStack(spacing: 7) {
                         Circle()
-                            .fill(viewModel.workspaceMode.isSandboxDemo ? Color.blue : Color.green)
-                            .frame(width: 8, height: 8)
-                        Text(viewModel.workspaceMode.badgeTitle)
-                            .font(.caption)
-                            .fontWeight(.medium)
+                            .fill(viewModel.workspaceMode.isSandboxDemo ? CalmTheme.accent : CalmTheme.safe)
+                            .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+                        CalmBadge(
+                            text: viewModel.workspaceMode.badgeTitle,
+                            tint: viewModel.workspaceMode.isSandboxDemo ? CalmTheme.accent : CalmTheme.muted
+                        )
+                        Spacer(minLength: 0)
                     }
-                    Text("v4.0 • Vault 2SKD+RSA • Trash Only")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    Text("MacSweep 4.1")
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.tertiary)
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 14)
                 .padding(.vertical, 10)
             }
         } detail: {
             VStack(spacing: 0) {
                 if let trashNotice = viewModel.pendingTrashedAppNotice {
                     HStack(spacing: 10) {
-                        Image(systemName: "trash.circle.fill").foregroundStyle(.purple)
+                        Image(systemName: "trash.circle.fill")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(CalmTheme.accent)
+                            .accessibilityHidden(true)
                         Text("'\(trashNotice.appName).app' was moved to Trash. Check for leftover ~/Library files?")
-                            .font(.callout)
+                            .font(CalmTheme.Typography.body)
+                            .foregroundStyle(.primary)
                         Spacer()
                         Button("Scan Leftovers") {
                             viewModel.pendingTrashedAppNotice = nil
@@ -65,47 +72,61 @@ struct ContentView: View {
                         }
                         .controlSize(.small)
                         .buttonStyle(.borderedProminent)
+                        .tint(CalmTheme.accent)
                         Button {
                             viewModel.pendingTrashedAppNotice = nil
                         } label: {
-                            Image(systemName: "xmark").font(.caption)
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss leftover notice")
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.purple.opacity(0.14))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(CalmTheme.accent.opacity(0.09))
+                    .overlay(alignment: .bottom) {
+                        Rectangle()
+                            .fill(CalmTheme.border)
+                            .frame(height: 0.75)
+                    }
                 }
 
                 if let errorBanner = viewModel.errorBanner {
-                    BannerStrip(text: errorBanner, tint: .red, systemImage: "exclamationmark.triangle.fill") {
+                    BannerStrip(text: errorBanner, tint: CalmTheme.alert, systemImage: "exclamationmark.triangle.fill") {
                         viewModel.errorBanner = nil
                     }
                 } else if let statusBanner = viewModel.statusBanner {
-                    BannerStrip(text: statusBanner, tint: .blue, systemImage: "info.circle.fill") {
+                    BannerStrip(text: statusBanner, tint: CalmTheme.accent, systemImage: "info.circle.fill") {
                         viewModel.statusBanner = nil
                     }
                 }
 
                 if viewModel.isScanning {
                     HStack(spacing: 12) {
-                        ProgressView().controlSize(.small)
+                        ProgressView()
+                            .controlSize(.small)
                         if let p = viewModel.scanProgress {
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 HStack {
-                                    Text("Scanning \(p.moduleName) (\(p.completedModules)/\(p.totalModules))...")
-                                        .font(.caption).fontWeight(.semibold)
+                                    Text("Scanning \(p.moduleName) (\(p.completedModules)/\(p.totalModules))…")
+                                        .font(CalmTheme.Typography.caption)
+                                        .fontWeight(.medium)
+                                        .foregroundStyle(.primary)
                                     Spacer()
                                     Text("\(ByteCountFormatter.string(fromByteCount: Int64(min(p.discoveredBytes, UInt64(Int64.max))), countStyle: .file)) found so far")
-                                        .font(.caption.monospacedDigit())
+                                        .font(CalmTheme.Typography.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
                                 ProgressView(value: p.fraction)
-                                    .tint(.accentColor)
+                                    .tint(CalmTheme.accent)
                             }
                         } else {
-                            Text("Scanning \(viewModel.activeScanModuleLabel)...")
-                                .font(.caption).fontWeight(.semibold)
+                            Text("Scanning \(viewModel.activeScanModuleLabel)…")
+                                .font(CalmTheme.Typography.caption)
+                                .fontWeight(.medium)
+                                .foregroundStyle(.primary)
                             Spacer()
                         }
                         Button("Cancel") {
@@ -114,9 +135,13 @@ struct ContentView: View {
                         .controlSize(.small)
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(.ultraThinMaterial)
-                    Divider()
+                    .padding(.vertical, 9)
+                    .background(CalmTheme.heroSurface)
+                    .overlay(alignment: .bottom) {
+                        Rectangle()
+                            .fill(CalmTheme.border)
+                            .frame(height: 0.75)
+                    }
                 }
 
                 Group {
@@ -155,6 +180,20 @@ struct ContentView: View {
             }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
+                    let diagCount = viewModel.snapshot?.allDiagnostics.count ?? 0
+                    if diagCount > 0 {
+                        let deniedCount = viewModel.snapshot?.allDiagnostics.filter { $0.severity == .permissionDenied }.count ?? 0
+                        Button {
+                            viewModel.showDiagnosticsSheet = true
+                        } label: {
+                            Label(
+                                deniedCount > 0 ? "Diagnostics (\(deniedCount) TCC)" : "Diagnostics (\(diagCount))",
+                                systemImage: deniedCount > 0 ? "exclamationmark.triangle" : "info.circle"
+                            )
+                        }
+                        .help("Inspect TCC permission-denied folders and skipped paths")
+                    }
+
                     if viewModel.isScanning {
                         Button("Cancel Scan") {
                             viewModel.cancelScan()
@@ -178,6 +217,7 @@ struct ContentView: View {
                             Label("Dry-Run Preview (\(viewModel.selectedItems.count))", systemImage: "eye")
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(CalmTheme.accent)
                     }
                 }
             }
@@ -186,13 +226,17 @@ struct ContentView: View {
             DryRunPreviewSheet(viewModel: viewModel)
                 .frame(minWidth: 780, minHeight: 540)
         }
+        .sheet(isPresented: $viewModel.showDiagnosticsSheet) {
+            ScanDiagnosticsSheet(viewModel: viewModel)
+        }
     }
 
     private func sidebarRow(_ section: SidebarSection) -> some View {
         Label {
-            HStack {
+            HStack(spacing: 6) {
                 Text(section.rawValue)
-                Spacer()
+                    .font(CalmTheme.Typography.body)
+                Spacer(minLength: 4)
                 badgeCount(for: section)
             }
         } icon: {
@@ -227,22 +271,14 @@ struct ContentView: View {
         case .passwordVault:
             let compromised = viewModel.vaultViewModel.watchtowerSummary?.compromisedCount ?? 0
             if compromised > 0 {
-                Text("\(compromised)")
-                    .font(.caption2).fontWeight(.bold)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(Color.red, in: Capsule())
+                tintedPillCount(compromised, tint: CalmTheme.alert)
             } else if viewModel.vaultViewModel.isUnlocked {
                 pillCount(viewModel.vaultViewModel.items.count)
             }
         case .securityAudit:
             let suspicious = viewModel.snapshot?.securityAudit.suspiciousCount ?? 0
             if suspicious > 0 {
-                Text("\(suspicious)")
-                    .font(.caption2).fontWeight(.bold)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(Color.orange, in: Capsule())
+                tintedPillCount(suspicious, tint: CalmTheme.caution)
             } else {
                 pillCount(viewModel.snapshot?.securityAudit.items.count ?? 0)
             }
@@ -251,12 +287,7 @@ struct ContentView: View {
                 $0.outcome == .movedToTrash && !viewModel.restoredRecordIDs.contains($0.id)
             }.count
             if restorable > 0 {
-                Text("\(restorable)")
-                    .font(.caption2)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.accentColor, in: Capsule())
+                tintedPillCount(restorable, tint: CalmTheme.accent)
             }
         }
     }
@@ -265,11 +296,21 @@ struct ContentView: View {
     private func pillCount(_ count: Int) -> some View {
         if count > 0 {
             Text("\(count)")
-                .font(.caption2)
-                .padding(.horizontal, 6)
+                .font(CalmTheme.Typography.badge.monospacedDigit())
+                .foregroundStyle(CalmTheme.muted)
+                .padding(.horizontal, 7)
                 .padding(.vertical, 2)
-                .background(.quaternary, in: Capsule())
+                .background(CalmTheme.muted.opacity(0.11), in: Capsule())
         }
+    }
+
+    private func tintedPillCount(_ count: Int, tint: Color) -> some View {
+        Text("\(count)")
+            .font(CalmTheme.Typography.badge.monospacedDigit())
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.12), in: Capsule())
     }
 }
 
@@ -282,22 +323,32 @@ struct BannerStrip: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: systemImage)
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(tint)
+                .accessibilityHidden(true)
             Text(text)
-                .font(.callout)
+                .font(CalmTheme.Typography.body)
+                .foregroundStyle(.primary)
                 .lineLimit(2)
             Spacer()
             Button {
                 onDismiss()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss banner")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(tint.opacity(0.12))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(tint.opacity(0.10))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(CalmTheme.border)
+                .frame(height: 0.75)
+        }
     }
 }
 
@@ -306,9 +357,9 @@ struct RiskBadgePill: View {
 
     private var color: Color {
         switch badge {
-        case .safe: return .green
-        case .review: return .orange
-        case .protected: return .red
+        case .safe: return CalmTheme.safe
+        case .review: return CalmTheme.caution
+        case .protected: return CalmTheme.alert
         }
     }
 
@@ -321,12 +372,6 @@ struct RiskBadgePill: View {
     }
 
     var body: some View {
-        Label(badge.rawValue, systemImage: icon)
-            .font(.caption2)
-            .fontWeight(.semibold)
-            .foregroundStyle(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(color.opacity(0.14), in: Capsule())
+        CalmBadge(text: badge.rawValue, systemImage: icon, tint: color)
     }
 }

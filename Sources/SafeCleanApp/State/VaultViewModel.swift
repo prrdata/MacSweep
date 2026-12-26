@@ -104,6 +104,25 @@ public final class VaultViewModel {
         }
     }
 
+    /// Cleanly removes system notification observers, cancels timers, locks vault, and clears concealed clipboard on quit.
+    public func cleanupForTermination() {
+        idleTimerTask?.cancel()
+        idleTimerTask = nil
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+            self.sleepObserver = nil
+        }
+        if let lockObserver {
+            DistributedNotificationCenter.default().removeObserver(lockObserver)
+            self.lockObserver = nil
+        }
+        clearInMemorySecrets()
+        let storeRef = store
+        Task.detached(priority: .userInitiated) {
+            await storeRef.lock()
+        }
+    }
+
     private func startIdleAutoLockMonitor() {
         idleTimerTask?.cancel()
         idleTimerTask = Task { [weak self] in
@@ -265,7 +284,9 @@ public final class VaultViewModel {
 
         Task {
             do {
-                let report = try PasswordCSVImporter.importFile(at: url, format: format)
+                let report = try await Task.detached(priority: .userInitiated) {
+                    try PasswordCSVImporter.importFile(at: url, format: format)
+                }.value
                 try await store.upsertItems(report.items)
                 try await self.reloadUnlockedItems()
                 self.pendingImportedCSVURL = url
@@ -318,6 +339,130 @@ public final class VaultViewModel {
             }
             self.isBusy = false
         }
+    }
+
+    public func updateExistingItem(
+        _ original: VaultItem,
+        title: String,
+        urlString: String,
+        username: String,
+        notes: String,
+        otpAuthURI: String?
+    ) {
+        errorMessage = nil
+        var updated = original
+        updated.title = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? original.title : title
+        updated.urlString = urlString
+        updated.username = username
+        updated.notes = notes
+        updated.otpAuthURI = otpAuthURI?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true ? nil : otpAuthURI
+        updated.updatedAt = Date()
+
+        isBusy = true
+        Task {
+            do {
+                try await store.upsertItem(updated)
+                try await self.reloadUnlockedItems()
+                self.selectedItemID = updated.id
+                self.statusMessage = "Updated '\(updated.title)' encrypted with fresh AES-256-GCM nonce."
+                await self.runWatchtowerAudit()
+            } catch {
+                self.errorMessage = String(describing: error)
+            }
+            self.isBusy = false
+        }
+    }
+
+    public func changeMasterPassword(currentPassword: String, newPassword: String, onSuccess: @escaping () -> Void) {
+        errorMessage = nil
+        isBusy = true
+        Task {
+            do {
+                try await store.changeMasterPassword(currentPassword: currentPassword, newPassword: newPassword)
+                self.statusMessage = "Master Password updated — vault DEK re-wrapped with fresh 256-bit salt and 600,000-round PBKDF2-SHA512."
+                onSuccess()
+            } catch {
+                self.errorMessage = String(describing: error)
+            }
+            self.isBusy = false
+        }
+    }
+
+    /// Loads 4 synthetic sample credentials so users can explore Watchtower & Guided Rotation
+    /// without exporting real personal passwords first.
+    public func loadSampleDemoCredentials() {
+        errorMessage = nil
+        isBusy = true
+        let strongPw = (try? PasswordGenerator.generatePassword()) ?? "Tr0p!cal-M0unt@in-94#Kite"
+        let samples: [VaultItem] = [
+            VaultItem(
+                title: "Demo Social (Compromised)",
+                urlString: "https://github.com",
+                username: "demo@example.com",
+                password: "password123",
+                notes: "Sample weak/common breached password for testing Guided Rotation.",
+                sourceLabel: "Demo Sample"
+            ),
+            VaultItem(
+                title: "Demo Forum (Reused + HTTP)",
+                urlString: "http://forum.example.com",
+                username: "demo@example.com",
+                password: "ReusedDemoPassword!2024",
+                notes: "Reused password over unencrypted HTTP.",
+                sourceLabel: "Demo Sample"
+            ),
+            VaultItem(
+                title: "Demo Store (Reused)",
+                urlString: "https://shop.example.com",
+                username: "demo@example.com",
+                password: "ReusedDemoPassword!2024",
+                notes: "Shares password with Demo Forum.",
+                sourceLabel: "Demo Sample"
+            ),
+            VaultItem(
+                title: "Demo Banking (Healthy)",
+                urlString: "https://bank.example.com",
+                username: "demo@example.com",
+                password: strongPw,
+                notes: "Strong unique password with 2FA enabled.",
+                otpAuthURI: "otpauth://totp/DemoBank:demo@example.com?secret=JBSWY3DPEHPK3PXP",
+                sourceLabel: "Demo Sample"
+            ),
+        ]
+        Task {
+            do {
+                try await store.upsertItems(samples)
+                try await self.reloadUnlockedItems()
+                self.statusMessage = "Added 4 sample credentials — inspect Watchtower alerts and try Guided Rotation."
+                await self.runWatchtowerAudit()
+            } catch {
+                self.errorMessage = String(describing: error)
+            }
+            self.isBusy = false
+        }
+    }
+
+    public func saveRSAEnvelopeToFile() {
+        guard let json = rsaRecoveryEnvelopeJSON else { return }
+        let panel = NSSavePanel()
+        panel.title = "Save RSA-4096 Recovery Envelope (.msrecovery)"
+        panel.nameFieldStringValue = "MacSweep-Recovery.msrecovery"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try Data(json.utf8).write(to: url, options: .atomic)
+            statusMessage = "Saved Recovery Envelope to \(url.lastPathComponent). Store the Private Key PEM separately offline."
+        } catch {
+            errorMessage = "Could not save recovery file: \(error.localizedDescription)"
+        }
+    }
+
+    public func loadRSAEnvelopeFromFile() -> String? {
+        let panel = NSOpenPanel()
+        panel.title = "Select RSA-4096 Recovery Envelope (.msrecovery)"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
     }
 
     public func deleteItem(_ item: VaultItem) {

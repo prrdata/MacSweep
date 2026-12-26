@@ -3,6 +3,7 @@ import ImageIO
 import SwiftUI
 
 /// Lightweight in-memory icon & image thumbnail cache backed by native macOS `NSWorkspace` and `ImageIO`.
+/// Heavy ImageIO thumbnail decoding runs off `@MainActor` via `Task.detached` to prevent UI frame drops.
 @MainActor
 final class FileIconCache {
     static let shared = FileIconCache()
@@ -25,11 +26,15 @@ final class FileIconCache {
         return img
     }
 
-    func thumbnail(forPath path: String, maxPixelSize: Int = 180) -> NSImage? {
-        let key = "\(path)#\(maxPixelSize)" as NSString
-        if let cached = thumbCache.object(forKey: key) {
-            return cached
-        }
+    func cachedThumbnail(forPath path: String, maxPixelSize: Int = 180) -> NSImage? {
+        thumbCache.object(forKey: "\(path)#\(maxPixelSize)" as NSString)
+    }
+
+    func storeThumbnail(_ image: NSImage, forPath path: String, maxPixelSize: Int = 180) {
+        thumbCache.setObject(image, forKey: "\(path)#\(maxPixelSize)" as NSString)
+    }
+
+    nonisolated static func decodeThumbnailCGImage(at path: String, maxPixelSize: Int) -> CGImage? {
         let url = URL(fileURLWithPath: path)
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let opts: [CFString: Any] = [
@@ -38,12 +43,7 @@ final class FileIconCache {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
         ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
-            return nil
-        }
-        let nsImg = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-        thumbCache.setObject(nsImg, forKey: key)
-        return nsImg
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
     }
 }
 
@@ -58,10 +58,11 @@ struct FileIconView: View {
             .interpolation(.high)
             .aspectRatio(contentMode: .fit)
             .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }
 
-/// Renders a memory-efficient ImageIO thumbnail for Similar Photos preview cards.
+/// Renders a memory-efficient ImageIO thumbnail off the main thread for Similar Photos preview cards.
 struct PhotoThumbnailView: View {
     let path: String
     var size: CGFloat = 96
@@ -89,7 +90,19 @@ struct PhotoThumbnailView: View {
                 .strokeBorder(.white.opacity(0.18), lineWidth: 1)
         )
         .task(id: path) {
-            image = FileIconCache.shared.thumbnail(forPath: path, maxPixelSize: Int(size * 2))
+            let maxPx = Int(size * 2)
+            if let cached = FileIconCache.shared.cachedThumbnail(forPath: path, maxPixelSize: maxPx) {
+                self.image = cached
+                return
+            }
+            let targetPath = path
+            let decodedCG = await Task.detached(priority: .userInitiated) {
+                FileIconCache.decodeThumbnailCGImage(at: targetPath, maxPixelSize: maxPx)
+            }.value
+            guard !Task.isCancelled, let cg = decodedCG else { return }
+            let nsImg = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            FileIconCache.shared.storeThumbnail(nsImg, forPath: targetPath, maxPixelSize: maxPx)
+            self.image = nsImg
         }
     }
 }

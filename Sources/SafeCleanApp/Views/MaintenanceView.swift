@@ -16,92 +16,143 @@ struct MaintenanceView: View {
         HSplitView {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label("Safe macOS Maintenance & Optimization", systemImage: "wrench.and.screwdriver.fill")
-                            .font(.title2).fontWeight(.bold)
-                        Text("Transparent, exact commands with live output logs. User-space tasks run without sudo; admin tasks are copyable Terminal commands (zero hidden privilege escalation).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        AppleIconBadge(
+                            systemImage: "wrench.and.screwdriver.fill",
+                            tint: CalmTheme.accent,
+                            size: 32
+                        )
+                        CalmPageHeader(
+                            title: "Safe Maintenance",
+                            subtitle: "Transparent commands with live output logs · Zero hidden privilege escalation"
+                        )
                     }
 
-                    GroupBox("User-Space Tasks (Run Directly — Zero Sudo)") {
-                        VStack(spacing: 10) {
+                    AppleGroupedSection(
+                        title: "User-Space Tasks",
+                        trailingText: "Runs directly · No sudo"
+                    ) {
+                        VStack(spacing: 12) {
                             ForEach(userTasks) { task in
                                 MaintenanceTaskRow(
                                     task: task,
                                     isRunning: viewModel.runningMaintenanceTaskID == task.id,
                                     onAction: { viewModel.runMaintenanceTask(task) }
                                 )
-                                if task.id != userTasks.last?.id { Divider() }
+                                if task.id != userTasks.last?.id {
+                                    Divider()
+                                }
                             }
                         }
-                        .padding(6)
                     }
 
-                    GroupBox("Administrator Tasks (Copyable Terminal Commands — Zero Auto-Sudo)") {
-                        VStack(spacing: 10) {
+                    AppleGroupedSection(
+                        title: "Administrator Tasks",
+                        trailingText: "Copyable Terminal commands · Zero auto-sudo"
+                    ) {
+                        VStack(spacing: 12) {
                             ForEach(adminTasks) { task in
                                 MaintenanceTaskRow(
                                     task: task,
                                     isRunning: false,
                                     onAction: { viewModel.runMaintenanceTask(task) }
                                 )
-                                if task.id != adminTasks.last?.id { Divider() }
+                                if task.id != adminTasks.last?.id {
+                                    Divider()
+                                }
                             }
                         }
-                        .padding(6)
                     }
                 }
                 .padding(20)
             }
+            .background(CalmTheme.canvas)
             .frame(minWidth: 460)
 
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Label("Live Maintenance Console", systemImage: "terminal")
-                        .font(.headline)
-                    Spacer()
-                    if !viewModel.maintenanceLogs.isEmpty {
-                        Button("Clear") {
-                            viewModel.maintenanceLogs.removeAll()
-                        }
-                        .controlSize(.small)
-                    }
-                }
-                .padding(12)
+            consolePane
+                .frame(minWidth: 320, idealWidth: 380)
+        }
+    }
 
-                Divider()
-
-                if viewModel.maintenanceLogs.isEmpty {
-                    ContentUnavailableView(
-                        "No Tasks Run Yet",
-                        systemImage: "terminal",
-                        description: Text("Run any user-space maintenance task to inspect its exact stdout/stderr output here.")
-                    )
-                } else {
-                    List(viewModel.maintenanceLogs) { log in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Image(systemName: log.succeeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                                    .foregroundStyle(log.succeeded ? .green : .red)
-                                Text(log.taskTitle).fontWeight(.semibold)
-                                Spacer()
-                                Text("exit \(log.exitCode) • \(log.ranAt.formatted(date: .omitted, time: .standard))")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            Text(log.output)
-                                .font(.caption.monospaced())
-                                .textSelection(.enabled)
-                                .padding(8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                        .padding(.vertical, 4)
+    private var consolePane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                AppleIconBadge(
+                    systemImage: "terminal",
+                    tint: CalmTheme.muted,
+                    size: 24
+                )
+                Text("Live Maintenance Console")
+                    .font(CalmTheme.Typography.sectionHeader)
+                    .foregroundStyle(.primary)
+                Spacer()
+                if !viewModel.maintenanceLogs.isEmpty {
+                    Button("Clear") {
+                        viewModel.maintenanceLogs.removeAll()
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
-            .frame(minWidth: 320, idealWidth: 380)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(CalmTheme.surface)
+
+            Divider()
+
+            if viewModel.maintenanceLogs.isEmpty {
+                ContentUnavailableView(
+                    "No Tasks Run Yet",
+                    systemImage: "terminal",
+                    description: Text("Run any user-space maintenance task to inspect its exact stdout/stderr output here.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CalmTheme.canvas)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(viewModel.maintenanceLogs) { log in
+                            CalmCard(padding: 12) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: log.succeeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                                            .foregroundStyle(log.succeeded ? CalmTheme.safe : CalmTheme.alert)
+                                        Text(log.taskTitle)
+                                            .font(CalmTheme.Typography.rowTitle)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        CalmBadge(
+                                            text: "exit \(log.exitCode)",
+                                            tint: log.succeeded ? CalmTheme.safe : CalmTheme.alert
+                                        )
+                                        Text(log.ranAt.formatted(date: .omitted, time: .standard))
+                                            .font(CalmTheme.Typography.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+
+                                    Text(log.output)
+                                        .font(CalmTheme.Typography.mono)
+                                        .foregroundStyle(.primary)
+                                        .textSelection(.enabled)
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(
+                                            CalmTheme.heroSurface,
+                                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .strokeBorder(CalmTheme.border, lineWidth: 0.75)
+                                        )
+                                }
+                            }
+                        }
+                    }
+                    .padding(14)
+                }
+                .background(CalmTheme.canvas)
+            }
         }
     }
 }
@@ -113,23 +164,35 @@ private struct MaintenanceTaskRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(task.title).font(.headline)
-                    Text(task.category)
-                        .font(.caption2)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(.quaternary, in: Capsule())
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(task.title)
+                        .font(CalmTheme.Typography.rowTitle)
+                        .foregroundStyle(.primary)
+                    CalmBadge(text: task.category, tint: CalmTheme.muted)
                 }
+
                 Text(task.subtitle)
-                    .font(.caption)
+                    .font(CalmTheme.Typography.caption)
                     .foregroundStyle(.secondary)
+
                 Text(task.commandPreview)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.blue)
+                    .font(CalmTheme.Typography.mono)
+                    .foregroundStyle(CalmTheme.accent)
                     .textSelection(.enabled)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        CalmTheme.heroSurface,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(CalmTheme.border, lineWidth: 0.75)
+                    )
             }
-            Spacer()
+
             Button {
                 onAction()
             } label: {
@@ -144,6 +207,7 @@ private struct MaintenanceTaskRow: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(isRunning)
+            .padding(.top, 2)
         }
     }
 }

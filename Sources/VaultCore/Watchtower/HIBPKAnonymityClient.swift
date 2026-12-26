@@ -11,7 +11,7 @@ public protocol RangeLookupTransport: Sendable {
 /// enforcing strict k-Anonymity prefix validation, `Add-Padding: true`, and ephemeral no-cache sessions.
 public struct URLSessionHIBPTransport: RangeLookupTransport, Sendable {
     public static let endpointBaseURL = "https://api.pwnedpasswords.com/range/"
-    public static let userAgent = "MacSweep-Watchtower/4.0"
+    public static let userAgent = "MacSweep-Watchtower/4.1"
 
     private let session: URLSession
 
@@ -57,6 +57,21 @@ public struct URLSessionHIBPTransport: RangeLookupTransport, Sendable {
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
+        } catch let urlErr as URLError {
+            switch urlErr.code {
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
+                throw VaultError.breachCheckFailed(
+                    detail: "Offline — cannot reach Have I Been Pwned. Disable Online k-Anonymity to run 100% offline Watchtower checks."
+                )
+            case .timedOut:
+                throw VaultError.breachCheckFailed(
+                    detail: "Timed out waiting for Have I Been Pwned (15s). Check your connection and try again."
+                )
+            default:
+                throw VaultError.breachCheckFailed(
+                    detail: "Network request to HIBP range API failed: \(urlErr.localizedDescription)"
+                )
+            }
         } catch {
             throw VaultError.breachCheckFailed(
                 detail: "Network request to HIBP range API failed: \(error.localizedDescription)"

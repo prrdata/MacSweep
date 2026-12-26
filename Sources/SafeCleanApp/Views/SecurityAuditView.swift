@@ -26,33 +26,7 @@ struct SecurityAuditView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Label("Code-Signature Persistence & Security Auditor", systemImage: "checkmark.shield.fill")
-                            .font(.headline)
-                            .foregroundStyle(.teal)
-                        Text("Cryptographically audits LaunchAgents, LaunchDaemons, Browser Extensions, Shell hooks, and Crontab using Apple's Security.framework (100% offline).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Run Security Audit") {
-                        viewModel.scanModule(.securityAudit)
-                    }
-                    .disabled(viewModel.isScanning)
-                }
-
-                Picker("Filter", selection: $filter) {
-                    ForEach(SecurityFilter.allCases) { f in
-                        Text(f.rawValue).tag(f)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 520)
-            }
-            .padding(14)
-
+            headerBar
             Divider()
 
             if viewModel.snapshot == nil {
@@ -65,94 +39,177 @@ struct SecurityAuditView: View {
                         viewModel.scanModule(.securityAudit)
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(CalmTheme.accent)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CalmTheme.canvas)
             } else if items.isEmpty {
                 ContentUnavailableView(
                     "No Matching Persistence Items",
                     systemImage: "checkmark.seal",
                     description: Text("No items matched the selected security filter.")
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CalmTheme.canvas)
             } else {
-                List(items) { item in
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 8) {
-                            if let scanItem = item.scanItem {
-                                Toggle(isOn: Binding(
-                                    get: { viewModel.isSelected(scanItem) },
-                                    set: { _ in viewModel.toggleSelection(for: scanItem) }
-                                )) {
-                                    EmptyView()
-                                }
-                                .toggleStyle(.checkbox)
-                                .disabled(!scanItem.isSelectableForTrash)
-                            }
-
-                            Text(item.name)
-                                .font(.headline)
-                            Text(item.category.rawValue)
-                                .font(.caption2)
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(.quaternary, in: Capsule())
-                            signatureBadge(item.signature)
-                            Spacer()
-                            if item.sourcePath.hasPrefix("/") {
-                                Button("Reveal") {
-                                    viewModel.revealInFinder(path: item.sourcePath)
-                                }
-                                .controlSize(.small)
-                            }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(items) { item in
+                            auditRowCard(item)
                         }
-
-                        Text("Source: \(item.sourcePath)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                        if let bin = item.targetBinaryPath {
-                            Text("Target Binary: \(bin)")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(item.signature == .binaryMissing ? Color.orange : Color.secondary)
-                        }
-                        Text(item.summary)
-                            .font(.caption)
-                            .foregroundStyle(item.signature.isSuspicious ? Color.orange : Color.primary)
                     }
-                    .padding(.vertical, 4)
+                    .padding(20)
                 }
+                .background(CalmTheme.canvas)
             }
 
             Divider()
-            HStack {
-                Text("System daemons, browser extensions & shell hooks are read-only; user LaunchAgents can be queued safely • \(viewModel.selectedItems.count) selected")
-                    .font(.caption)
-                Spacer()
-                Button {
-                    viewModel.runDryRunPreview()
-                } label: {
-                    Label("Dry-Run Preview...", systemImage: "eye")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(viewModel.selectedItems.isEmpty || viewModel.isExecuting)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(.bar)
+            actionFooter
         }
+    }
+
+    private var headerBar: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                AppleIconBadge(
+                    systemImage: "checkmark.shield.fill",
+                    tint: CalmTheme.safe,
+                    size: 30
+                )
+                CalmPageHeader(
+                    title: "Security & Persistence Audit",
+                    subtitle: "Offline Apple Security.framework verification of LaunchAgents, Daemons, Browser Extensions, Shell hooks & Crontab"
+                )
+                Spacer()
+                Button("Run Security Audit") {
+                    viewModel.scanModule(.securityAudit)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.isScanning)
+            }
+
+            HStack(spacing: 12) {
+                Picker("Filter", selection: $filter) {
+                    ForEach(SecurityFilter.allCases) { f in
+                        Text(f.rawValue).tag(f)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 520)
+
+                Spacer()
+
+                if viewModel.snapshot != nil {
+                    CalmBadge(
+                        text: "\(items.count) item(s)",
+                        tint: CalmTheme.muted
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(CalmTheme.surface)
+    }
+
+    private func auditRowCard(_ item: PersistenceAuditItem) -> some View {
+        CalmCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    if let scanItem = item.scanItem {
+                        Toggle(isOn: Binding(
+                            get: { viewModel.isSelected(scanItem) },
+                            set: { _ in viewModel.toggleSelection(for: scanItem) }
+                        )) {
+                            EmptyView()
+                        }
+                        .toggleStyle(.checkbox)
+                        .disabled(!scanItem.isSelectableForTrash)
+                    }
+
+                    Text(item.name)
+                        .font(CalmTheme.Typography.rowTitle)
+                        .foregroundStyle(.primary)
+
+                    CalmBadge(
+                        text: item.category.rawValue,
+                        tint: CalmTheme.muted
+                    )
+
+                    signatureBadge(item.signature)
+
+                    Spacer()
+
+                    if item.sourcePath.hasPrefix("/") {
+                        Button("Reveal") {
+                            viewModel.revealInFinder(path: item.sourcePath)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Source: \(item.sourcePath)")
+                        .font(CalmTheme.Typography.mono)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+
+                    if let bin = item.targetBinaryPath {
+                        Text("Target Binary: \(bin)")
+                            .font(CalmTheme.Typography.mono)
+                            .foregroundStyle(item.signature == .binaryMissing ? CalmTheme.caution : Color.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(CalmTheme.heroSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(CalmTheme.border, lineWidth: 0.75)
+                )
+
+                Text(item.summary)
+                    .font(CalmTheme.Typography.caption)
+                    .foregroundStyle(item.signature.isSuspicious ? CalmTheme.caution : Color.primary)
+            }
+        }
+    }
+
+    private var actionFooter: some View {
+        HStack {
+            Text("System daemons, browser extensions & shell hooks are read-only; user LaunchAgents can be queued safely · \(viewModel.selectedItems.count) selected")
+                .font(CalmTheme.Typography.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button {
+                viewModel.runDryRunPreview()
+            } label: {
+                Label("Dry-Run Preview...", systemImage: "eye")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(CalmTheme.accent)
+            .disabled(viewModel.selectedItems.isEmpty || viewModel.isExecuting)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(CalmTheme.surface)
     }
 
     @ViewBuilder
     private func signatureBadge(_ verdict: CodeSignatureVerdict) -> some View {
         let (color, icon): (Color, String) = switch verdict {
-        case .appleSigned: (.green, "checkmark.seal.fill")
-        case .developerSigned: (.blue, "checkmark.shield.fill")
-        case .adHocSigned: (.orange, "exclamationmark.shield.fill")
-        case .unsigned: (.red, "xmark.shield.fill")
-        case .invalidSignature: (.red, "exclamationmark.octagon.fill")
-        case .binaryMissing: (.orange, "questionmark.folder.fill")
-        case .scriptOrNonBinary: (.secondary, "doc.plaintext")
+        case .appleSigned: (CalmTheme.safe, "checkmark.seal.fill")
+        case .developerSigned: (CalmTheme.accent, "checkmark.shield.fill")
+        case .adHocSigned: (CalmTheme.caution, "exclamationmark.shield.fill")
+        case .unsigned: (CalmTheme.alert, "xmark.shield.fill")
+        case .invalidSignature: (CalmTheme.alert, "exclamationmark.octagon.fill")
+        case .binaryMissing: (CalmTheme.caution, "questionmark.folder.fill")
+        case .scriptOrNonBinary: (CalmTheme.muted, "doc.plaintext")
         }
-        Label(verdict.label, systemImage: icon)
-            .font(.caption2).fontWeight(.bold)
-            .foregroundStyle(color)
-            .padding(.horizontal, 7).padding(.vertical, 2)
-            .background(color.opacity(0.14), in: Capsule())
+        CalmBadge(text: verdict.label, systemImage: icon, tint: color)
     }
 }

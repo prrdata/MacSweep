@@ -16,47 +16,7 @@ struct LargeOldFilesView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("Strictly Read-Only Size & Age Index", systemImage: "eye.circle.fill")
-                        .font(.headline)
-                        .foregroundStyle(.teal)
-                    Spacer()
-                    if let res = viewModel.snapshot?.largeOldFiles {
-                        Text("Scanned \(res.scannedFileCount) files • \(res.excludedCount) excluded")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                HStack(spacing: 12) {
-                    HStack(spacing: 6) {
-                        Text("Min Size (MB):").font(.caption)
-                        TextField("100", value: $viewModel.largeFileMinMB, format: .number)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 72)
-                    }
-                    HStack(spacing: 6) {
-                        Text("Min Age (Days):").font(.caption)
-                        TextField("90", value: $viewModel.oldFileMinDays, format: .number)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 64)
-                    }
-                    HStack(spacing: 6) {
-                        Text("Exclusions:").font(.caption)
-                        TextField(".git, node_modules, .photoslibrary", text: $viewModel.excludedPatternsText)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    Button("Re-Index") {
-                        viewModel.scanModule(.largeOldFiles)
-                    }
-                }
-
-                TextField("Filter indexed files...", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-            }
-            .padding(14)
-
+            headerBar
             Divider()
 
             if items.isEmpty && (viewModel.snapshot?.largeOldFiles.scannedFileCount ?? 0) == 0 {
@@ -69,48 +29,155 @@ struct LargeOldFilesView: View {
                         viewModel.scanModule(.largeOldFiles)
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(CalmTheme.accent)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CalmTheme.canvas)
             } else if items.isEmpty {
                 ContentUnavailableView(
                     "No Files Matched Thresholds",
                     systemImage: "checkmark.circle",
                     description: Text("No files exceeded the size or age criteria outside excluded paths.")
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CalmTheme.canvas)
             } else {
-                List(items) { item in
-                    HStack(alignment: .top, spacing: 12) {
-                        FileIconView(path: item.path, size: 26)
-                            .padding(.top, 2)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 8) {
-                                Text(item.displayName).font(.headline)
-                                RiskBadgePill(badge: item.riskBadge)
-                                Text("Read-Only")
-                                    .font(.caption2)
-                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Color.teal.opacity(0.14), in: Capsule())
-                                Spacer()
-                                Text(item.formattedSize)
-                                    .font(.callout.monospacedDigit())
-                                    .fontWeight(.semibold)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        AppleGroupedSection(
+                            title: "Indexed Files",
+                            trailingText: "\(items.count) shown"
+                        ) {
+                            LazyVStack(spacing: 0) {
+                                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                                    fileRow(item)
+                                    if idx < items.count - 1 {
+                                        Divider()
+                                            .padding(.leading, 38)
+                                    }
+                                }
                             }
-                            Text(item.path)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                            Text(item.reason)
-                                .font(.caption)
                         }
-
-                        Button("Reveal") {
-                            viewModel.revealInFinder(path: item.path)
-                        }
-                        .controlSize(.small)
                     }
-                    .padding(.vertical, 4)
+                    .padding(20)
                 }
+                .background(CalmTheme.canvas)
             }
         }
+    }
+
+    private var headerBar: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                AppleIconBadge(
+                    systemImage: "eye.circle.fill",
+                    tint: CalmTheme.accent,
+                    size: 30
+                )
+                CalmPageHeader(
+                    title: "Large & Old Files",
+                    subtitle: "Strictly read-only size & age index · Never downloads iCloud placeholders"
+                )
+                Spacer()
+                if let res = viewModel.snapshot?.largeOldFiles {
+                    CalmBadge(
+                        text: "\(res.scannedFileCount) scanned · \(res.excludedCount) excluded",
+                        tint: CalmTheme.muted
+                    )
+                }
+            }
+
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    Text("Min Size (MB)")
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("100", value: $viewModel.largeFileMinMB, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .frame(width: 68)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Min Age (Days)")
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("90", value: $viewModel.oldFileMinDays, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .frame(width: 60)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Exclusions")
+                        .font(CalmTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                    TextField(".git, node_modules, .photoslibrary", text: $viewModel.excludedPatternsText)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                }
+
+                Button("Re-Index") {
+                    viewModel.scanModule(.largeOldFiles)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.isScanning)
+            }
+
+            TextField("Filter indexed files by path or reason...", text: $searchText)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(CalmTheme.surface)
+    }
+
+    private func fileRow(_ item: ScanItem) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            FileIconView(path: item.path, size: 26)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(item.displayName)
+                        .font(CalmTheme.Typography.rowTitle)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    RiskBadgePill(badge: item.riskBadge)
+
+                    CalmBadge(
+                        text: "Read-Only",
+                        systemImage: "eye",
+                        tint: CalmTheme.muted
+                    )
+
+                    Spacer()
+
+                    Text(item.formattedSize)
+                        .font(CalmTheme.Typography.rowTitle.monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+
+                Text(item.path)
+                    .font(CalmTheme.Typography.mono)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+
+                Text(item.reason)
+                    .font(CalmTheme.Typography.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button("Reveal") {
+                viewModel.revealInFinder(path: item.path)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .padding(.top, 2)
+        }
+        .padding(.vertical, 8)
     }
 }

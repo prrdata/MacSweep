@@ -88,6 +88,7 @@ public final class AppViewModel {
     public var statusBanner: String?
     public var errorBanner: String?
     public var hasFullDiskAccess: Bool = false
+    public var showDiagnosticsSheet: Bool = false
 
     // Maintenance console logs
     public var maintenanceLogs: [MaintenanceRunResult] = []
@@ -114,18 +115,91 @@ public final class AppViewModel {
 
     private var scanTask: Task<Void, Never>?
     private var sandboxProcessInspector: StaticProcessInspector?
+    private var activeSandboxRootURL: URL?
+    private var terminateObserver: NSObjectProtocol?
 
     public init() {
+        let prefs = AppPreferences.load()
+        self.includeXcodeDerivedData = prefs.includeXcodeDerivedData
+        self.includeXcodeArchives = prefs.includeXcodeArchives
+        self.includeXcodeDeviceSupport = prefs.includeXcodeDeviceSupport
+        self.largeFileMinMB = prefs.largeFileMinMB
+        self.oldFileMinDays = prefs.oldFileMinDays
+        self.duplicateMinMB = prefs.duplicateMinMB
+        self.excludedPatternsText = prefs.excludedPatternsText
+        self.vaultViewModel.allowOnlineKAnonymity = prefs.allowOnlineKAnonymity
+
         refreshFullDiskAccessStatus()
         refreshSystemHealth()
+        if prefs.trashWatcherEnabled {
+            setTrashWatcherEnabled(true, persist: false)
+        }
         Task { await refreshAuditLog() }
+
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.performShutdownCleanup()
+            }
+        }
+    }
+
+    public func persistPreferences() {
+        let prefs = AppPreferences(
+            includeXcodeDerivedData: includeXcodeDerivedData,
+            includeXcodeArchives: includeXcodeArchives,
+            includeXcodeDeviceSupport: includeXcodeDeviceSupport,
+            largeFileMinMB: largeFileMinMB,
+            oldFileMinDays: oldFileMinDays,
+            duplicateMinMB: duplicateMinMB,
+            excludedPatternsText: excludedPatternsText,
+            trashWatcherEnabled: trashWatcherEnabled,
+            allowOnlineKAnonymity: vaultViewModel.allowOnlineKAnonymity
+        )
+        prefs.save()
+    }
+
+    public func resetPreferencesToDefaults() {
+        let def = AppPreferences.defaults
+        includeXcodeDerivedData = def.includeXcodeDerivedData
+        includeXcodeArchives = def.includeXcodeArchives
+        includeXcodeDeviceSupport = def.includeXcodeDeviceSupport
+        largeFileMinMB = def.largeFileMinMB
+        oldFileMinDays = def.oldFileMinDays
+        duplicateMinMB = def.duplicateMinMB
+        excludedPatternsText = def.excludedPatternsText
+        vaultViewModel.allowOnlineKAnonymity = def.allowOnlineKAnonymity
+        setTrashWatcherEnabled(def.trashWatcherEnabled)
+        persistPreferences()
+        statusBanner = "Preferences restored to safe defaults."
+    }
+
+    public func performShutdownCleanup() {
+        scanTask?.cancel()
+        trashWatcher.stop()
+        cleanupActiveSandboxDirectory()
+        vaultViewModel.cleanupForTermination()
+        if let terminateObserver {
+            NotificationCenter.default.removeObserver(terminateObserver)
+            self.terminateObserver = nil
+        }
+    }
+
+    private func cleanupActiveSandboxDirectory() {
+        if let sandboxURL = activeSandboxRootURL {
+            try? FileManager.default.removeItem(at: sandboxURL)
+            activeSandboxRootURL = nil
+        }
     }
 
     public func refreshSystemHealth() {
         systemHealth = SystemHealthInspector.capture()
     }
 
-    public func setTrashWatcherEnabled(_ enabled: Bool) {
+    public func setTrashWatcherEnabled(_ enabled: Bool, persist: Bool = true) {
         trashWatcherEnabled = enabled
         if enabled {
             trashWatcher.start { [weak self] notice in
@@ -135,6 +209,9 @@ public final class AppViewModel {
             }
         } else {
             trashWatcher.stop()
+        }
+        if persist {
+            persistPreferences()
         }
     }
 
@@ -554,7 +631,14 @@ public final class AppViewModel {
             let report = await engine.execute(items: itemsToMove, mode: .trash)
             self.lastExecutionReport = report
             self.isExecuting = false
-            self.selectedItemIDs.removeAll()
+
+            // Remove only moved items from selection so failed items stay inspectable.
+            let movedIDs = Set(
+                report.results
+                    .filter { $0.status == .movedToTrash }
+                    .map(\.item.id)
+            )
+            self.selectedItemIDs.subtract(movedIDs)
 
             // Patch in-memory snapshot immediately (zero sluggish full-disk rescan!).
             let movedPaths = Set(
@@ -564,6 +648,10 @@ public final class AppViewModel {
             )
             if !movedPaths.isEmpty {
                 self.snapshot = self.snapshot?.removingTrashedPaths(movedPaths)
+            }
+
+            if !report.auditWarnings.isEmpty {
+                self.errorBanner = "Audit warning: \(report.auditWarnings.joined(separator: "; "))"
             }
 
             self.refreshSystemHealth()
@@ -653,181 +741,192 @@ public final class AppViewModel {
         }
     }
 
-    // MARK: - Safe Temp-Dir Demo Sandbox (Full v3.0 Showcase)
+    // MARK: - Safe Temp-Dir Demo Sandbox (Off-Main-Thread Creation + Automatic Cleanup)
 
     public func switchToSandboxDemo() {
-        do {
-            let demoRoot = FileManager.default.temporaryDirectory
-                .appendingPathComponent("MacSweepDemo-\(UUID().uuidString)")
-            let home = demoRoot.appendingPathComponent("Home")
-            let apps = demoRoot.appendingPathComponent("Applications")
-            let sysDaemons = demoRoot.appendingPathComponent("SystemLaunchDaemons")
-            let fm = FileManager.default
+        cleanupActiveSandboxDirectory()
+        isScanning = true
+        activeScanModuleLabel = "Preparing Demo Sandbox"
+        errorBanner = nil
 
-            let dirs = [
-                apps,
-                sysDaemons,
-                home.appendingPathComponent("Applications"),
-                home.appendingPathComponent("Downloads"),
-                home.appendingPathComponent("Documents"),
-                home.appendingPathComponent("Pictures"),
-                home.appendingPathComponent("Library/Caches/com.demo.staleapp"),
-                home.appendingPathComponent("Library/Caches/com.apple.bird"),
-                home.appendingPathComponent("Library/Caches/Homebrew/downloads"),
-                home.appendingPathComponent("Library/Caches/Google/Chrome/Default/Cache"),
-                home.appendingPathComponent("Library/Caches/pip/wheels"),
-                home.appendingPathComponent(".npm/_cacache"),
-                home.appendingPathComponent("Library/Logs"),
-                home.appendingPathComponent("Library/Mail Downloads"),
-                home.appendingPathComponent("Library/Application Support/MobileSync/Backup/00008130-DEMO"),
-                home.appendingPathComponent("Library/Application Support/com.demo.DemoTool"),
-                home.appendingPathComponent("Library/Application Support/com.deleted.LegacySuite"),
-                home.appendingPathComponent("Library/Application Support/Slack/Cache"),
-                home.appendingPathComponent("Library/Application Support/Slack/Local Storage"),
-                home.appendingPathComponent("Library/Application Support/Code/Code Cache"),
-                home.appendingPathComponent("Library/Application Support/Google/Chrome/Default/Extensions/demoext/1.0.0"),
-                home.appendingPathComponent("Library/Application Support/StandalonePack/fr.lproj"),
-                home.appendingPathComponent("Library/Preferences"),
-                home.appendingPathComponent("Library/Containers/com.demo.DemoTool"),
-                home.appendingPathComponent("Library/LaunchAgents"),
-                home.appendingPathComponent("Library/Developer/Xcode/DerivedData/DemoProject-123"),
-                home.appendingPathComponent("Library/Developer/Xcode/Archives/2026-01-01"),
-                demoRoot.appendingPathComponent("OutsideSecret"),
-                demoRoot.appendingPathComponent(".SyntheticTrash"),
-                demoRoot.appendingPathComponent(".audit"),
-            ]
-            for d in dirs {
-                try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        Task {
+            do {
+                let demoRoot = try await Task.detached(priority: .userInitiated) {
+                    try Self.buildSandboxDemoFixtureOnDisk()
+                }.value
+
+                self.activeSandboxRootURL = demoRoot
+                self.largeFileMinMB = 1
+                self.sandboxProcessInspector = StaticProcessInspector(apps: [
+                    RunningAppInfo(bundleIdentifier: "com.tinyspeck.slackmacgap", bundlePath: "/Applications/Slack.app", localizedName: "Slack")
+                ])
+                self.workspaceMode = .sandboxDemo(rootURL: demoRoot)
+                self.snapshot = nil
+                self.selectedItemIDs = []
+                self.isScanning = false
+                self.statusBanner = "Launched Safe Demo Sandbox (\(demoRoot.lastPathComponent)). Slack is simulated as running — test Quit-to-Unlock, Vision Similar Photos, Space Lens, Heavy Storage, Dry-Run, and Undo safely."
+                self.startFullScan()
+            } catch {
+                self.isScanning = false
+                self.errorBanner = "Failed creating demo sandbox: \(error.localizedDescription)"
             }
-
-            let oldDate = Date().addingTimeInterval(-45 * 86_400)
-            let veryOldDate = Date().addingTimeInterval(-140 * 86_400)
-
-            let cacheFile = home.appendingPathComponent("Library/Caches/com.demo.staleapp/blob.dat")
-            try Data(repeating: 0x42, count: 65_536).write(to: cacheFile)
-            try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: cacheFile.path)
-            try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: cacheFile.deletingLastPathComponent().path)
-
-            try Data("apple-protected".utf8).write(to: home.appendingPathComponent("Library/Caches/com.apple.bird/sync.db"))
-
-            // Dev & App Safe Caches
-            try Data(repeating: 0x11, count: 1_500_000).write(to: home.appendingPathComponent("Library/Caches/Homebrew/downloads/bottle.tar.gz"))
-            try Data(repeating: 0x22, count: 900_000).write(to: home.appendingPathComponent(".npm/_cacache/content.bin"))
-            try Data("//registry/:_authToken=DO_NOT_TOUCH".utf8).write(to: home.appendingPathComponent(".npm/.npmrc"))
-            try Data(repeating: 0x33, count: 600_000).write(to: home.appendingPathComponent("Library/Caches/pip/wheels/pkg.whl"))
-            try Data(repeating: 0x44, count: 1_200_000).write(to: home.appendingPathComponent("Library/Caches/Google/Chrome/Default/Cache/f_001"))
-            try Data(repeating: 0x55, count: 800_000).write(to: home.appendingPathComponent("Library/Application Support/Slack/Cache/data_0"))
-            try Data("SLACK_AUTH_SESSION".utf8).write(to: home.appendingPathComponent("Library/Application Support/Slack/Local Storage/session.ldb"))
-            try Data(repeating: 0x66, count: 500_000).write(to: home.appendingPathComponent("Library/Application Support/Code/Code Cache/js.bin"))
-
-            // Heavy Storage: iOS Backup, Mail Attachment, Old DMG Installer
-            let backupDir = home.appendingPathComponent("Library/Application Support/MobileSync/Backup/00008130-DEMO")
-            let backupInfo: [String: Any] = [
-                "Device Name": "Demo iPhone 16 Pro",
-                "Product Version": "18.2",
-                "Last Backup Date": oldDate,
-            ]
-            try PropertyListSerialization.data(fromPropertyList: backupInfo, format: .xml, options: 0)
-                .write(to: backupDir.appendingPathComponent("Info.plist"))
-            try Data(repeating: 0x99, count: 2_500_000).write(to: backupDir.appendingPathComponent("BackupData.bin"))
-            try Data(repeating: 0x88, count: 400_000).write(to: home.appendingPathComponent("Library/Mail Downloads/Quarterly-Deck.pdf"))
-
-            // Orphaned App Leftover
-            let orphanDir = home.appendingPathComponent("Library/Application Support/com.deleted.LegacySuite")
-            try Data(repeating: 0x77, count: 350_000).write(to: orphanDir.appendingPathComponent("legacy.db"))
-            try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: orphanDir.path)
-
-            // Logs & Symlinks
-            let oldLog = home.appendingPathComponent("Library/Logs/demo-old.log")
-            try Data("Old diagnostic log\n".utf8).write(to: oldLog)
-            try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldLog.path)
-
-            try Data("SECRET".utf8).write(to: demoRoot.appendingPathComponent("OutsideSecret/do-not-delete.txt"))
-            try fm.createSymbolicLink(
-                atPath: home.appendingPathComponent("Library/Caches/broken-local-link").path,
-                withDestinationPath: "./missing-cache-target"
-            )
-            try fm.createSymbolicLink(
-                atPath: home.appendingPathComponent("Library/Caches/blocked-escape-link").path,
-                withDestinationPath: demoRoot.appendingPathComponent("OutsideSecret/do-not-delete.txt").path
-            )
-
-            try Data("\"hi\"=\"bonjour\";\n".utf8).write(
-                to: home.appendingPathComponent("Library/Application Support/StandalonePack/fr.lproj/Localizable.strings")
-            )
-            try Data(repeating: 0x58, count: 131_072).write(
-                to: home.appendingPathComponent("Library/Developer/Xcode/DerivedData/DemoProject-123/index.dat")
-            )
-
-            // Synthetic DemoTool.app + associated Library files
-            let appContents = apps.appendingPathComponent("DemoTool.app/Contents")
-            try fm.createDirectory(at: appContents.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
-            let plist: [String: Any] = [
-                "CFBundleIdentifier": "com.demo.DemoTool",
-                "CFBundleDisplayName": "DemoTool",
-                "CFBundleShortVersionString": "3.0.0",
-            ]
-            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-                .write(to: appContents.appendingPathComponent("Info.plist"))
-            try Data("#!/bin/sh\n".utf8).write(to: appContents.appendingPathComponent("MacOS/DemoTool"))
-            try Data("app-support".utf8).write(to: home.appendingPathComponent("Library/Application Support/com.demo.DemoTool/config.json"))
-            try Data("<plist/>".utf8).write(to: home.appendingPathComponent("Library/Preferences/com.demo.DemoTool.plist"))
-
-            // Old Installer DMG + Exact Duplicate Pair + Vision Similar Sunset Photos
-            let bigArchive = home.appendingPathComponent("Downloads/old-demo-installer.dmg")
-            try Data(repeating: 0x7A, count: 2 * 1_048_576).write(to: bigArchive)
-            try fm.setAttributes([.modificationDate: veryOldDate], ofItemAtPath: bigArchive.path)
-
-            let dupOrig = home.appendingPathComponent("Documents/presentation-final.pdf")
-            let dupCopy = home.appendingPathComponent("Downloads/presentation-final (copy).pdf")
-            let dupPayload = Data(repeating: 0xAB, count: 450_000)
-            try dupPayload.write(to: dupOrig)
-            try dupPayload.write(to: dupCopy)
-            try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: dupOrig.path)
-
-            try renderDemoSunsetPNG(to: home.appendingPathComponent("Pictures/beach_sunset_original.png"), width: 320, height: 240)
-            try renderDemoSunsetPNG(to: home.appendingPathComponent("Pictures/beach_sunset_burst2.png"), width: 280, height: 210)
-
-            // Security Audit demo artifacts: Orphaned LaunchAgent + System Daemon + Chrome Extension + Shell hook
-            let orphanAgent: [String: Any] = [
-                "Label": "com.deleted.LegacyUpdater",
-                "ProgramArguments": ["/Applications/DeletedLegacy.app/Contents/MacOS/Updater"],
-                "RunAtLoad": true,
-            ]
-            try PropertyListSerialization.data(fromPropertyList: orphanAgent, format: .xml, options: 0)
-                .write(to: home.appendingPathComponent("Library/LaunchAgents/com.deleted.LegacyUpdater.plist"))
-
-            let sysDaemon: [String: Any] = [
-                "Label": "com.apple.demo.ReadOnlySystemDaemon",
-                "ProgramArguments": ["/bin/ls"],
-                "KeepAlive": true,
-            ]
-            try PropertyListSerialization.data(fromPropertyList: sysDaemon, format: .xml, options: 0)
-                .write(to: sysDaemons.appendingPathComponent("com.apple.demo.ReadOnlySystemDaemon.plist"))
-
-            let extManifest = """
-            {"name":"Demo Broad Extension","version":"1.0.0","permissions":["tabs","<all_urls>"]}
-            """
-            try Data(extManifest.utf8).write(
-                to: home.appendingPathComponent("Library/Application Support/Google/Chrome/Default/Extensions/demoext/1.0.0/manifest.json")
-            )
-
-            self.largeFileMinMB = 1
-            self.sandboxProcessInspector = StaticProcessInspector(apps: [
-                RunningAppInfo(bundleIdentifier: "com.tinyspeck.slackmacgap", bundlePath: "/Applications/Slack.app", localizedName: "Slack")
-            ])
-            self.workspaceMode = .sandboxDemo(rootURL: demoRoot)
-            self.snapshot = nil
-            self.selectedItemIDs = []
-            self.statusBanner = "Launched Safe Demo Sandbox (\(demoRoot.lastPathComponent)). Slack is simulated as running — test Quit-to-Unlock, Vision Similar Photos, Space Lens, Heavy Storage, Dry-Run, and Undo safely."
-            self.startFullScan()
-        } catch {
-            self.errorBanner = "Failed creating demo sandbox: \(error.localizedDescription)"
         }
     }
 
-    private func renderDemoSunsetPNG(to url: URL, width: Int, height: Int) throws {
-        let rep = NSBitmapImageRep(
+    private nonisolated static func buildSandboxDemoFixtureOnDisk() throws -> URL {
+        let demoRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacSweepDemo-\(UUID().uuidString)")
+        let home = demoRoot.appendingPathComponent("Home")
+        let apps = demoRoot.appendingPathComponent("Applications")
+        let sysDaemons = demoRoot.appendingPathComponent("SystemLaunchDaemons")
+        let fm = FileManager.default
+
+        let dirs = [
+            apps,
+            sysDaemons,
+            home.appendingPathComponent("Applications"),
+            home.appendingPathComponent("Downloads"),
+            home.appendingPathComponent("Documents"),
+            home.appendingPathComponent("Pictures"),
+            home.appendingPathComponent("Library/Caches/com.demo.staleapp"),
+            home.appendingPathComponent("Library/Caches/com.apple.bird"),
+            home.appendingPathComponent("Library/Caches/Homebrew/downloads"),
+            home.appendingPathComponent("Library/Caches/Google/Chrome/Default/Cache"),
+            home.appendingPathComponent("Library/Caches/pip/wheels"),
+            home.appendingPathComponent(".npm/_cacache"),
+            home.appendingPathComponent("Library/Logs"),
+            home.appendingPathComponent("Library/Mail Downloads"),
+            home.appendingPathComponent("Library/Application Support/MobileSync/Backup/00008130-DEMO"),
+            home.appendingPathComponent("Library/Application Support/com.demo.DemoTool"),
+            home.appendingPathComponent("Library/Application Support/com.deleted.LegacySuite"),
+            home.appendingPathComponent("Library/Application Support/Slack/Cache"),
+            home.appendingPathComponent("Library/Application Support/Slack/Local Storage"),
+            home.appendingPathComponent("Library/Application Support/Code/Code Cache"),
+            home.appendingPathComponent("Library/Application Support/Google/Chrome/Default/Extensions/demoext/1.0.0"),
+            home.appendingPathComponent("Library/Application Support/StandalonePack/fr.lproj"),
+            home.appendingPathComponent("Library/Preferences"),
+            home.appendingPathComponent("Library/Containers/com.demo.DemoTool"),
+            home.appendingPathComponent("Library/LaunchAgents"),
+            home.appendingPathComponent("Library/Developer/Xcode/DerivedData/DemoProject-123"),
+            home.appendingPathComponent("Library/Developer/Xcode/Archives/2026-01-01"),
+            demoRoot.appendingPathComponent("OutsideSecret"),
+            demoRoot.appendingPathComponent(".SyntheticTrash"),
+            demoRoot.appendingPathComponent(".audit"),
+        ]
+        for d in dirs {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+
+        let oldDate = Date().addingTimeInterval(-45 * 86_400)
+        let veryOldDate = Date().addingTimeInterval(-140 * 86_400)
+
+        let cacheFile = home.appendingPathComponent("Library/Caches/com.demo.staleapp/blob.dat")
+        try Data(repeating: 0x42, count: 65_536).write(to: cacheFile)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: cacheFile.path)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: cacheFile.deletingLastPathComponent().path)
+
+        try Data("apple-protected".utf8).write(to: home.appendingPathComponent("Library/Caches/com.apple.bird/sync.db"))
+
+        try Data(repeating: 0x11, count: 1_500_000).write(to: home.appendingPathComponent("Library/Caches/Homebrew/downloads/bottle.tar.gz"))
+        try Data(repeating: 0x22, count: 900_000).write(to: home.appendingPathComponent(".npm/_cacache/content.bin"))
+        try Data("//registry/:_authToken=DO_NOT_TOUCH".utf8).write(to: home.appendingPathComponent(".npm/.npmrc"))
+        try Data(repeating: 0x33, count: 600_000).write(to: home.appendingPathComponent("Library/Caches/pip/wheels/pkg.whl"))
+        try Data(repeating: 0x44, count: 1_200_000).write(to: home.appendingPathComponent("Library/Caches/Google/Chrome/Default/Cache/f_001"))
+        try Data(repeating: 0x55, count: 800_000).write(to: home.appendingPathComponent("Library/Application Support/Slack/Cache/data_0"))
+        try Data("SLACK_AUTH_SESSION".utf8).write(to: home.appendingPathComponent("Library/Application Support/Slack/Local Storage/session.ldb"))
+        try Data(repeating: 0x66, count: 500_000).write(to: home.appendingPathComponent("Library/Application Support/Code/Code Cache/js.bin"))
+
+        let backupDir = home.appendingPathComponent("Library/Application Support/MobileSync/Backup/00008130-DEMO")
+        let backupInfo: [String: Any] = [
+            "Device Name": "Demo iPhone 16 Pro",
+            "Product Version": "18.2",
+            "Last Backup Date": oldDate,
+        ]
+        try PropertyListSerialization.data(fromPropertyList: backupInfo, format: .xml, options: 0)
+            .write(to: backupDir.appendingPathComponent("Info.plist"))
+        try Data(repeating: 0x99, count: 2_500_000).write(to: backupDir.appendingPathComponent("BackupData.bin"))
+        try Data(repeating: 0x88, count: 400_000).write(to: home.appendingPathComponent("Library/Mail Downloads/Quarterly-Deck.pdf"))
+
+        let orphanDir = home.appendingPathComponent("Library/Application Support/com.deleted.LegacySuite")
+        try Data(repeating: 0x77, count: 350_000).write(to: orphanDir.appendingPathComponent("legacy.db"))
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: orphanDir.path)
+
+        let oldLog = home.appendingPathComponent("Library/Logs/demo-old.log")
+        try Data("Old diagnostic log\n".utf8).write(to: oldLog)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldLog.path)
+
+        try Data("SECRET".utf8).write(to: demoRoot.appendingPathComponent("OutsideSecret/do-not-delete.txt"))
+        try fm.createSymbolicLink(
+            atPath: home.appendingPathComponent("Library/Caches/broken-local-link").path,
+            withDestinationPath: "./missing-cache-target"
+        )
+        try fm.createSymbolicLink(
+            atPath: home.appendingPathComponent("Library/Caches/blocked-escape-link").path,
+            withDestinationPath: demoRoot.appendingPathComponent("OutsideSecret/do-not-delete.txt").path
+        )
+
+        try Data("\"hi\"=\"bonjour\";\n".utf8).write(
+            to: home.appendingPathComponent("Library/Application Support/StandalonePack/fr.lproj/Localizable.strings")
+        )
+        try Data(repeating: 0x58, count: 131_072).write(
+            to: home.appendingPathComponent("Library/Developer/Xcode/DerivedData/DemoProject-123/index.dat")
+        )
+
+        let appContents = apps.appendingPathComponent("DemoTool.app/Contents")
+        try fm.createDirectory(at: appContents.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "com.demo.DemoTool",
+            "CFBundleDisplayName": "DemoTool",
+            "CFBundleShortVersionString": "4.1.0",
+        ]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: appContents.appendingPathComponent("Info.plist"))
+        try Data("#!/bin/sh\n".utf8).write(to: appContents.appendingPathComponent("MacOS/DemoTool"))
+        try Data("app-support".utf8).write(to: home.appendingPathComponent("Library/Application Support/com.demo.DemoTool/config.json"))
+        try Data("<plist/>".utf8).write(to: home.appendingPathComponent("Library/Preferences/com.demo.DemoTool.plist"))
+
+        let bigArchive = home.appendingPathComponent("Downloads/old-demo-installer.dmg")
+        try Data(repeating: 0x7A, count: 2 * 1_048_576).write(to: bigArchive)
+        try fm.setAttributes([.modificationDate: veryOldDate], ofItemAtPath: bigArchive.path)
+
+        let dupOrig = home.appendingPathComponent("Documents/presentation-final.pdf")
+        let dupCopy = home.appendingPathComponent("Downloads/presentation-final (copy).pdf")
+        let dupPayload = Data(repeating: 0xAB, count: 450_000)
+        try dupPayload.write(to: dupOrig)
+        try dupPayload.write(to: dupCopy)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: dupOrig.path)
+
+        try renderDemoSunsetPNG(to: home.appendingPathComponent("Pictures/beach_sunset_original.png"), width: 320, height: 240)
+        try renderDemoSunsetPNG(to: home.appendingPathComponent("Pictures/beach_sunset_burst2.png"), width: 280, height: 210)
+
+        let orphanAgent: [String: Any] = [
+            "Label": "com.deleted.LegacyUpdater",
+            "ProgramArguments": ["/Applications/DeletedLegacy.app/Contents/MacOS/Updater"],
+            "RunAtLoad": true,
+        ]
+        try PropertyListSerialization.data(fromPropertyList: orphanAgent, format: .xml, options: 0)
+            .write(to: home.appendingPathComponent("Library/LaunchAgents/com.deleted.LegacyUpdater.plist"))
+
+        let sysDaemon: [String: Any] = [
+            "Label": "com.apple.demo.ReadOnlySystemDaemon",
+            "ProgramArguments": ["/bin/ls"],
+            "KeepAlive": true,
+        ]
+        try PropertyListSerialization.data(fromPropertyList: sysDaemon, format: .xml, options: 0)
+            .write(to: sysDaemons.appendingPathComponent("com.apple.demo.ReadOnlySystemDaemon.plist"))
+
+        let extManifest = """
+        {"name":"Demo Broad Extension","version":"1.0.0","permissions":["tabs","<all_urls>"]}
+        """
+        try Data(extManifest.utf8).write(
+            to: home.appendingPathComponent("Library/Application Support/Google/Chrome/Default/Extensions/demoext/1.0.0/manifest.json")
+        )
+
+        return demoRoot
+    }
+
+    private nonisolated static func renderDemoSunsetPNG(to url: URL, width: Int, height: Int) throws {
+        guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: width,
             pixelsHigh: height,
@@ -838,9 +937,10 @@ public final class AppViewModel {
             colorSpaceName: .deviceRGB,
             bytesPerRow: 0,
             bitsPerPixel: 0
-        )!
+        ), let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
+            return
+        }
         NSGraphicsContext.saveGraphicsState()
-        let ctx = NSGraphicsContext(bitmapImageRep: rep)!
         NSGraphicsContext.current = ctx
         let cg = ctx.cgContext
         let w = CGFloat(width), h = CGFloat(height)
@@ -863,12 +963,13 @@ public final class AppViewModel {
     }
 
     public func switchToLiveUserHome() {
-        self.largeFileMinMB = 100
+        cleanupActiveSandboxDirectory()
+        self.largeFileMinMB = AppPreferences.load().largeFileMinMB
         self.sandboxProcessInspector = nil
         self.workspaceMode = .liveUserHome
         self.snapshot = nil
         self.selectedItemIDs = []
-        self.statusBanner = "Switched to Live Home mode (Dry-Run default, Trash-only)."
+        self.statusBanner = "Switched to Live Home mode and cleaned up temporary Demo Sandbox files."
         Task { await refreshAuditLog() }
     }
 

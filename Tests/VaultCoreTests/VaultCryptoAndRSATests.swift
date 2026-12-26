@@ -1092,4 +1092,97 @@ struct VaultCryptoAndRSATests {
             try await store.unlock(masterPassword: "Version-Check-Master-2026!", secretKeyOverride: created.secretKey)
         }
     }
+
+    // MARK: - 12. Master Password Rotation (changeMasterPassword)
+
+    @Test("changeMasterPassword verifies current credentials, rejects weak passwords, rotates wrapping key, preserves items/Secret Key, and keeps 0600 permissions")
+    func changeMasterPasswordReWrapsVaultDEKAndPreservesAllItems() async throws {
+        let rootDir = try makeIsolatedVaultDirectory()
+        defer { removeDirectory(rootDir) }
+
+        let vaultFileURL = rootDir.appendingPathComponent("vault.msvault")
+        let keychain = InMemoryVaultKeychainStore()
+        let biometrics = MockBiometricAuthProvider()
+        let oldPassword = "Initial-Master-Password-2026!"
+        let newPassword = "Rotated-Master-Password-2026#99"
+
+        let store = EncryptedVaultStore(
+            vaultFileURL: vaultFileURL,
+            policy: .fastForTests,
+            keychain: keychain,
+            biometrics: biometrics
+        )
+        let created = try await store.initializeVault(masterPassword: oldPassword, enableBiometricUnlock: true)
+
+        let savedItem = VaultItem(
+            title: "Production Database",
+            urlString: "https://db.corp.example",
+            username: "dba",
+            password: "Super-Strong-DB-Password-77!",
+            notes: "Primary cluster",
+            passwordHistory: [
+                PasswordHistoryEntry(password: "Legacy-DB-Pass-2025", reason: "Quarterly rotation"),
+            ]
+        )
+        try await store.upsertItem(savedItem)
+
+        let beforeDisk = try JSONDecoder().decode(EncryptedVaultFile.self, from: Data(contentsOf: vaultFileURL))
+
+        // 1. Wrong current password MUST fail closed without mutating the vault.
+        await #expect(throws: VaultError.authenticationFailed) {
+            try await store.changeMasterPassword(currentPassword: "Wrong-Current-Password!", newPassword: newPassword)
+        }
+
+        // 2. Weak / too-short new password MUST fail closed.
+        do {
+            try await store.changeMasterPassword(currentPassword: oldPassword, newPassword: "short")
+            Issue.record("Expected short new password to fail with invalidMasterPassword")
+        } catch VaultError.invalidMasterPassword {
+            // Expected
+        }
+
+        // 3. Valid Master Password change succeeds, rotates salt, preserves items, and keeps POSIX 0600.
+        try await store.changeMasterPassword(currentPassword: oldPassword, newPassword: newPassword)
+        #expect(await store.isUnlocked == true)
+        #expect(try posixPermissions(at: vaultFileURL) == 0o600)
+
+        let afterDisk = try JSONDecoder().decode(EncryptedVaultFile.self, from: Data(contentsOf: vaultFileURL))
+        #expect(afterDisk.vaultID == beforeDisk.vaultID)
+        #expect(afterDisk.saltBase64 != beforeDisk.saltBase64)
+        #expect(afterDisk.wrappedVaultDEK.ciphertextBase64 != beforeDisk.wrappedVaultDEK.ciphertextBase64)
+
+        await store.lock()
+
+        // 4. Cold unlock with OLD Master Password + original Secret Key MUST fail.
+        let coldOldStore = EncryptedVaultStore(
+            vaultFileURL: vaultFileURL,
+            policy: .fastForTests,
+            keychain: InMemoryVaultKeychainStore(),
+            biometrics: MockBiometricAuthProvider()
+        )
+        await #expect(throws: VaultError.authenticationFailed) {
+            try await coldOldStore.unlock(masterPassword: oldPassword, secretKeyOverride: created.secretKey)
+        }
+
+        // 5. Cold unlock with NEW Master Password + original Secret Key SUCCEEDS and recovers all items + history.
+        let coldNewStore = EncryptedVaultStore(
+            vaultFileURL: vaultFileURL,
+            policy: .fastForTests,
+            keychain: InMemoryVaultKeychainStore(),
+            biometrics: MockBiometricAuthProvider()
+        )
+        try await coldNewStore.unlock(masterPassword: newPassword, secretKeyOverride: created.secretKey)
+        let recovered = try await coldNewStore.listItems()
+        #expect(recovered == [savedItem])
+
+        // 6. Biometric unlock remains functional after Master Password change (synced reuse key).
+        let bioStore = EncryptedVaultStore(
+            vaultFileURL: vaultFileURL,
+            policy: .fastForTests,
+            keychain: keychain,
+            biometrics: biometrics
+        )
+        try await bioStore.unlockWithBiometrics()
+        #expect(try await bioStore.listItems() == [savedItem])
+    }
 }

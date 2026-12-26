@@ -37,53 +37,7 @@ struct ActivityLogView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    if let chain = viewModel.chainVerification {
-                        Label(
-                            chain.isValid ? "Tamper-Evident Audit Chain: \(chain.detail)" : "Audit Chain Alert: \(chain.detail)",
-                            systemImage: chain.isValid ? "checkmark.seal.fill" : "exclamationmark.triangle.fill"
-                        )
-                        .font(.callout)
-                        .foregroundStyle(chain.isValid ? .teal : .red)
-                    }
-                    Spacer()
-                    if let sessionID = viewModel.latestRestorableSessionID {
-                        Button {
-                            viewModel.restoreSession(sessionID)
-                        } label: {
-                            Label("Undo Entire Latest Session", systemImage: "arrow.uturn.backward.circle.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.teal)
-                        .disabled(viewModel.isExecuting)
-                    }
-                }
-
-                HStack {
-                    Picker("Filter", selection: $filter) {
-                        ForEach(LogFilter.allCases) { f in
-                            Text(f.rawValue).tag(f)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 560)
-
-                    Spacer()
-
-                    Button {
-                        Task { await viewModel.refreshAuditLog() }
-                    } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                    }
-
-                    Button("Reveal Audit JSONL") {
-                        viewModel.revealInFinder(path: viewModel.currentEnvironment.auditLogDirectory.path)
-                    }
-                }
-            }
-            .padding(14)
-
+            headerBar
             Divider()
 
             if filteredRecords.isEmpty {
@@ -92,25 +46,98 @@ struct ActivityLogView: View {
                     systemImage: "clock.arrow.circlepath",
                     description: Text("Dry-Run previews, Trash moves, Safety blocks, and Undo restores are persisted atomically as hash-chained JSON Lines with SHA-256 undo metadata.")
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CalmTheme.canvas)
             } else {
-                List(filteredRecords) { record in
-                    AuditRecordRow(
-                        record: record,
-                        isAlreadyRestored: viewModel.restoredRecordIDs.contains(record.id),
-                        isBusy: viewModel.isExecuting,
-                        onUndo: { viewModel.restoreRecord(record) },
-                        onCopyHash: {
-                            if let hash = record.sha256 {
-                                viewModel.copyToPasteboard(hash)
-                            }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(filteredRecords) { record in
+                            AuditRecordRow(
+                                record: record,
+                                isAlreadyRestored: viewModel.restoredRecordIDs.contains(record.id),
+                                isBusy: viewModel.isExecuting,
+                                onUndo: { viewModel.restoreRecord(record) },
+                                onCopyHash: {
+                                    if let hash = record.sha256 {
+                                        viewModel.copyToPasteboard(hash)
+                                    }
+                                }
+                            )
                         }
-                    )
+                    }
+                    .padding(20)
                 }
+                .background(CalmTheme.canvas)
             }
         }
         .task {
             await viewModel.refreshAuditLog()
         }
+    }
+
+    private var headerBar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                AppleIconBadge(
+                    systemImage: "clock.arrow.circlepath",
+                    tint: CalmTheme.accent,
+                    size: 30
+                )
+                CalmPageHeader(
+                    title: "Activity & Undo Log",
+                    subtitle: "Hash-chained JSONL audit ledger with SHA-256 restore verification"
+                )
+                Spacer()
+                if let sessionID = viewModel.latestRestorableSessionID {
+                    Button {
+                        viewModel.restoreSession(sessionID)
+                    } label: {
+                        Label("Undo Entire Latest Session", systemImage: "arrow.uturn.backward.circle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(CalmTheme.accent)
+                    .controlSize(.small)
+                    .disabled(viewModel.isExecuting)
+                }
+            }
+
+            HStack(spacing: 10) {
+                if let chain = viewModel.chainVerification {
+                    CalmBadge(
+                        text: chain.isValid ? "Tamper-Evident Chain · \(chain.detail)" : "Audit Chain Alert · \(chain.detail)",
+                        systemImage: chain.isValid ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
+                        tint: chain.isValid ? CalmTheme.safe : CalmTheme.alert
+                    )
+                }
+
+                Spacer()
+
+                Button {
+                    Task { await viewModel.refreshAuditLog() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("Reveal Audit JSONL") {
+                    viewModel.revealInFinder(path: viewModel.currentEnvironment.auditLogDirectory.path)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            Picker("Filter", selection: $filter) {
+                ForEach(LogFilter.allCases) { f in
+                    Text(f.rawValue).tag(f)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 560)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(CalmTheme.surface)
     }
 }
 
@@ -126,87 +153,105 @@ private struct AuditRecordRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    outcomeBadge
-                    Text(record.category.displayName)
-                        .font(.caption2)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(.quaternary, in: Capsule())
-                    RiskBadgePill(badge: record.riskBadge)
-                    Text(record.timestamp.formatted(date: .abbreviated, time: .standard))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(ByteCountFormatter.string(fromByteCount: Int64(min(record.sizeBytes, UInt64(Int64.max))), countStyle: .file))
-                        .font(.caption.monospacedDigit())
-                        .fontWeight(.semibold)
-                }
+        CalmCard(padding: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        outcomeBadge
 
-                Text("Original: \(record.originalPath)")
-                    .font(.caption.monospaced())
-                    .textSelection(.enabled)
+                        CalmBadge(
+                            text: record.category.displayName,
+                            tint: CalmTheme.muted
+                        )
 
-                if let trashPath = record.trashPath {
-                    Text("Trash:    \(trashPath)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
+                        RiskBadgePill(badge: record.riskBadge)
 
-                if let sha256 = record.sha256, let alg = record.hashAlgorithm {
-                    HStack(spacing: 6) {
-                        Text("\(alg.rawValue): \(sha256.prefix(20))...")
-                            .font(.caption2.monospaced())
+                        Text(record.timestamp.formatted(date: .abbreviated, time: .standard))
+                            .font(CalmTheme.Typography.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
-                        Button("Copy Digest", action: onCopyHash)
-                            .buttonStyle(.link)
-                            .font(.caption2)
+
+                        Spacer()
+
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(min(record.sizeBytes, UInt64(Int64.max))), countStyle: .file))
+                            .font(CalmTheme.Typography.rowTitle.monospacedDigit())
+                            .foregroundStyle(.primary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Original: \(record.originalPath)")
+                            .font(CalmTheme.Typography.mono)
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+
+                        if let trashPath = record.trashPath {
+                            Text("Trash:    \(trashPath)")
+                                .font(CalmTheme.Typography.mono)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        CalmTheme.heroSurface,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(CalmTheme.border, lineWidth: 0.75)
+                    )
+
+                    if let sha256 = record.sha256, let alg = record.hashAlgorithm {
+                        HStack(spacing: 8) {
+                            Text("\(alg.rawValue): \(sha256.prefix(20))…")
+                                .font(CalmTheme.Typography.mono)
+                                .foregroundStyle(.secondary)
+                            Button("Copy Digest", action: onCopyHash)
+                                .buttonStyle(.plain)
+                                .font(CalmTheme.Typography.caption)
+                                .foregroundStyle(CalmTheme.accent)
+                        }
+                    }
+
+                    if let err = record.errorMessage {
+                        Text(err)
+                            .font(CalmTheme.Typography.caption)
+                            .foregroundStyle(CalmTheme.alert)
                     }
                 }
 
-                if let err = record.errorMessage {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                if canRestore {
+                    Button {
+                        onUndo()
+                    } label: {
+                        Label("Undo Restore", systemImage: "arrow.uturn.backward")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(CalmTheme.accent)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                } else if isAlreadyRestored && record.outcome == .movedToTrash {
+                    CalmBadge(
+                        text: "Restored",
+                        systemImage: "checkmark.circle.fill",
+                        tint: CalmTheme.safe
+                    )
                 }
-            }
-
-            if canRestore {
-                Button {
-                    onUndo()
-                } label: {
-                    Label("Undo Restore", systemImage: "arrow.uturn.backward")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(isBusy)
-            } else if isAlreadyRestored && record.outcome == .movedToTrash {
-                Text("Restored")
-                    .font(.caption2)
-                    .foregroundStyle(.teal)
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(Color.teal.opacity(0.14), in: Capsule())
             }
         }
-        .padding(.vertical, 4)
     }
 
     @ViewBuilder
     private var outcomeBadge: some View {
         let (label, color): (String, Color) = switch record.outcome {
-        case .previewEligible: ("DRY-RUN", .blue)
-        case .movedToTrash: ("TRASHED", .orange)
-        case .restored: ("RESTORED", .teal)
-        case .blocked: ("BLOCKED", .red)
-        case .failed: ("FAILED", .red)
-        case .skippedCancelled: ("CANCELLED", .gray)
+        case .previewEligible: ("Dry-Run", CalmTheme.accent)
+        case .movedToTrash: ("Trashed", CalmTheme.caution)
+        case .restored: ("Restored", CalmTheme.safe)
+        case .blocked: ("Blocked", CalmTheme.alert)
+        case .failed: ("Failed", CalmTheme.alert)
+        case .skippedCancelled: ("Cancelled", CalmTheme.muted)
         }
-        Text(label)
-            .font(.caption2).fontWeight(.bold)
-            .foregroundStyle(color)
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(color.opacity(0.14), in: Capsule())
+        CalmBadge(text: label, tint: color)
     }
 }

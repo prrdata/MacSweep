@@ -132,6 +132,47 @@ struct EdgeCaseResilienceTests {
         #expect(scanResult.items.contains(where: { $0.path == normalFile.path }))
         #expect(scanResult.diagnostics.contains(where: { $0.severity == .permissionDenied }))
     }
+
+    @Test("Unwritable audit directory fails closed BEFORE moving any file to Trash so Undo metadata is never lost")
+    func unwritableAuditDirectoryFailsClosedBeforeTrashMove() async throws {
+        let fixture = try SyntheticFixture()
+        defer {
+            try? fixture.chmodPath(fixture.auditDirectoryURL.path, mode: 0o755)
+            fixture.cleanup()
+        }
+
+        let cachesDir = fixture.homeURL.appendingPathComponent("Library/Caches")
+        let targetFile = try fixture.writeFile(relativeToHome: "Library/Caches/precious.cache", content: "KEEP_INTACT", daysOld: 10)
+
+        let engine = fixture.makeSafetyEngine()
+        let item = engine.classifyCandidate(
+            path: targetFile.path,
+            allowedRoot: cachesDir.path,
+            category: .userCache,
+            defaultRisk: .safe,
+            reason: "Test cache file"
+        )
+        #expect(item.isSelectableForTrash)
+
+        // Ensure audit directory exists, then make it read-only (0o555).
+        try FileManager.default.createDirectory(at: fixture.auditDirectoryURL, withIntermediateDirectories: true)
+        try fixture.chmodPath(fixture.auditDirectoryURL.path, mode: 0o555)
+
+        let report = await engine.execute(items: [item], mode: .trash)
+        #expect(report.trashedCount == 0)
+        #expect(report.failedCount == 1)
+        #expect(!report.auditWarnings.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: targetFile.path))
+        #expect(try String(contentsOf: targetFile, encoding: .utf8) == "KEEP_INTACT")
+
+        // Restoring writability allows Trash move + audit logging to proceed cleanly.
+        try fixture.chmodPath(fixture.auditDirectoryURL.path, mode: 0o755)
+        let retryReport = await engine.execute(items: [item], mode: .trash)
+        #expect(retryReport.trashedCount == 1)
+        #expect(retryReport.failedCount == 0)
+        #expect(retryReport.auditWarnings.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: targetFile.path))
+    }
 }
 
 private final class TaskHandleBox: @unchecked Sendable {

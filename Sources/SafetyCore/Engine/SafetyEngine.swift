@@ -190,6 +190,7 @@ public struct SafetyEngine: Sendable {
     ) async -> ExecutionReport {
         let startedAt = Date()
         var results: [ItemExecutionResult] = []
+        var auditWarnings: [String] = []
         var wasCancelled = false
 
         // Fail closed if `.undo` is passed directly to `execute`.
@@ -206,6 +207,30 @@ public struct SafetyEngine: Sendable {
                 results: results,
                 wasCancelled: false
             )
+        }
+
+        // In `.trash` mode, verify the audit log is writable BEFORE mutating any user file so Undo metadata is never silently lost.
+        if mode == .trash && !items.isEmpty {
+            do {
+                try await auditLogger.verifyWritable()
+            } catch {
+                let err = SafetyError.trashMoveFailed(
+                    path: auditLogger.auditDirectory.path,
+                    detail: "Audit log is not writable (\(error)); aborted Trash move to guarantee Undo safety"
+                )
+                for item in items {
+                    results.append(ItemExecutionResult(item: item, status: .failed, error: err))
+                }
+                return ExecutionReport(
+                    sessionID: sessionID,
+                    mode: mode,
+                    startedAt: startedAt,
+                    finishedAt: Date(),
+                    results: results,
+                    wasCancelled: false,
+                    auditWarnings: [err.description]
+                )
+            }
         }
 
         for item in items {
@@ -228,7 +253,11 @@ public struct SafetyEngine: Sendable {
                     errorCode: SafetyError.cancelled.code,
                     errorMessage: SafetyError.cancelled.description
                 )
-                try? await auditLogger.append(record)
+                do {
+                    try await auditLogger.append(record)
+                } catch {
+                    auditWarnings.append("Audit write failed for \(item.displayName): \(error)")
+                }
                 results.append(
                     ItemExecutionResult(
                         item: item,
@@ -240,7 +269,8 @@ public struct SafetyEngine: Sendable {
                 continue
             }
 
-            let singleResult = await processSingleItem(item: item, mode: mode, sessionID: sessionID)
+            let (singleResult, warning) = await processSingleItem(item: item, mode: mode, sessionID: sessionID)
+            if let warning { auditWarnings.append(warning) }
             results.append(singleResult)
         }
 
@@ -250,7 +280,8 @@ public struct SafetyEngine: Sendable {
             startedAt: startedAt,
             finishedAt: Date(),
             results: results,
-            wasCancelled: wasCancelled
+            wasCancelled: wasCancelled,
+            auditWarnings: auditWarnings
         )
     }
 
@@ -258,7 +289,7 @@ public struct SafetyEngine: Sendable {
         item: ScanItem,
         mode: ExecutionMode,
         sessionID: UUID
-    ) async -> ItemExecutionResult {
+    ) async -> (ItemExecutionResult, String?) {
         // Step 1: Full pre-flight & TOCTOU re-validation.
         let validated: ValidatedPathInfo
         switch toctouValidator.revalidateForTrash(item: item) {
@@ -271,30 +302,7 @@ public struct SafetyEngine: Sendable {
             } else {
                 status = .failed
             }
-            let record = AuditRecord(
-                sessionID: sessionID,
-                timestamp: Date(),
-                mode: mode,
-                outcome: status,
-                originalPath: item.path,
-                entryType: item.fingerprint?.entryType,
-                sizeBytes: item.sizeBytes,
-                deviceID: item.fingerprint?.deviceID,
-                inode: item.fingerprint?.inode,
-                category: item.category,
-                riskBadge: item.riskBadge,
-                reason: item.reason,
-                allowedRoot: item.allowedRoot,
-                errorCode: safetyError.code,
-                errorMessage: safetyError.description
-            )
-            try? await auditLogger.append(record)
-            return ItemExecutionResult(
-                item: item,
-                status: status,
-                error: safetyError,
-                auditRecordID: record.id
-            )
+            return await recordError(item: item, mode: mode, sessionID: sessionID, status: status, error: safetyError)
         }
 
         // Step 2: DRY-RUN mode exits cleanly with ZERO filesystem mutation.
@@ -314,11 +322,19 @@ public struct SafetyEngine: Sendable {
                 reason: item.reason,
                 allowedRoot: validated.allowedRoot
             )
-            try? await auditLogger.append(record)
-            return ItemExecutionResult(
-                item: item,
-                status: .previewEligible,
-                auditRecordID: record.id
+            var warning: String?
+            do {
+                try await auditLogger.append(record)
+            } catch {
+                warning = "Audit write failed for dry-run preview of \(item.displayName): \(error)"
+            }
+            return (
+                ItemExecutionResult(
+                    item: item,
+                    status: .previewEligible,
+                    auditRecordID: record.id
+                ),
+                warning
             )
         }
 
@@ -390,14 +406,22 @@ public struct SafetyEngine: Sendable {
             reason: item.reason,
             allowedRoot: validated.allowedRoot
         )
-        try? await auditLogger.append(record)
+        var warning: String?
+        do {
+            try await auditLogger.append(record)
+        } catch {
+            warning = "Moved \(item.displayName) to Trash at \(resultingTrashURL.path), but audit log write failed: \(error)"
+        }
 
-        return ItemExecutionResult(
-            item: item,
-            status: .movedToTrash,
-            trashPath: resultingTrashURL.path,
-            digest: digest,
-            auditRecordID: record.id
+        return (
+            ItemExecutionResult(
+                item: item,
+                status: .movedToTrash,
+                trashPath: resultingTrashURL.path,
+                digest: digest,
+                auditRecordID: record.id
+            ),
+            warning
         )
     }
 
@@ -407,7 +431,7 @@ public struct SafetyEngine: Sendable {
         sessionID: UUID,
         status: ItemExecutionStatus,
         error: SafetyError
-    ) async -> ItemExecutionResult {
+    ) async -> (ItemExecutionResult, String?) {
         let record = AuditRecord(
             sessionID: sessionID,
             timestamp: Date(),
@@ -425,8 +449,16 @@ public struct SafetyEngine: Sendable {
             errorCode: error.code,
             errorMessage: error.description
         )
-        try? await auditLogger.append(record)
-        return ItemExecutionResult(item: item, status: status, error: error, auditRecordID: record.id)
+        var warning: String?
+        do {
+            try await auditLogger.append(record)
+        } catch {
+            warning = "Audit write failed for error record of \(item.displayName): \(error)"
+        }
+        return (
+            ItemExecutionResult(item: item, status: status, error: error, auditRecordID: record.id),
+            warning
+        )
     }
 
     private func mapCocoaTrashError(_ error: NSError, path: String) -> SafetyError {

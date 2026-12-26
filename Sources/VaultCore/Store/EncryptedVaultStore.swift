@@ -707,6 +707,121 @@ public actor EncryptedVaultStore {
         return newSecretKey
     }
 
+    // MARK: - Master Password Change (Re-Keys Vault Wrapping Without Losing Items)
+
+    /// Re-keys the encrypted vault under a new Master Password while keeping all items encrypted with the vault DEK.
+    /// Verifies `currentPassword` + Secret Key first, generates a fresh 256-bit salt, re-wraps the vault DEK,
+    /// and preserves the existing Secret Key (so previously saved Secret Keys remain valid) while updating atomic `0600` storage.
+    public func changeMasterPassword(
+        currentPassword: String,
+        newPassword: String,
+        secretKeyOverride: String? = nil
+    ) throws {
+        guard isUnlocked, let currentVaultID = vaultID, let dek = vaultDEK, !dek.isWiped else {
+            throw VaultError.vaultLocked
+        }
+        try validateMasterPassword(newPassword)
+
+        let file = try readVaultFile()
+        guard file.vaultID == currentVaultID else {
+            throw VaultError.authenticationFailed
+        }
+        guard let oldSalt = Data(base64Encoded: file.saltBase64), oldSalt.count >= 16 else {
+            throw VaultError.authenticationFailed
+        }
+
+        let secretKey: String
+        if let override = secretKeyOverride, !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            secretKey = VaultCryptoEngine.normalizeSecretKey(override)
+        } else if let loaded = try keychain.loadSecret(account: Self.secretKeyAccount(for: currentVaultID)) {
+            var mutableLoaded = loaded
+            defer { Self.zeroize(&mutableLoaded) }
+            guard let decoded = String(data: mutableLoaded, encoding: .utf8), !decoded.isEmpty else {
+                throw VaultError.authenticationFailed
+            }
+            secretKey = VaultCryptoEngine.normalizeSecretKey(decoded)
+        } else {
+            throw VaultError.authenticationFailed
+        }
+
+        // 1. Verify current Master Password + Secret Key by unwrapping the on-disk DEK.
+        let oldDerived = try VaultCryptoEngine.deriveKeys2SKD(
+            masterPassword: currentPassword,
+            secretKey: secretKey,
+            salt: oldSalt,
+            iterations: file.kdfIterations
+        )
+        defer { oldDerived.wipeAll() }
+
+        var verifiedDEKBytes = try VaultCryptoEngine.openAESGCM(
+            blob: file.wrappedVaultDEK,
+            key: oldDerived.vaultWrappingKey,
+            aad: Self.dekAAD(vaultID: currentVaultID)
+        )
+        defer { Self.zeroize(&verifiedDEKBytes) }
+
+        var activeDEKBytes = dek.copyData()
+        defer { Self.zeroize(&activeDEKBytes) }
+        guard VaultCryptoEngine.constantTimeEqual(verifiedDEKBytes, activeDEKBytes) else {
+            throw VaultError.authenticationFailed
+        }
+
+        // 2. Derive new 2SKD wrapping key with a fresh 256-bit salt and production KDF iterations.
+        let newSalt = try VaultCryptoEngine.generateRandomBytes(count: 32)
+        let newDerived = try VaultCryptoEngine.deriveKeys2SKD(
+            masterPassword: newPassword,
+            secretKey: secretKey,
+            salt: newSalt,
+            iterations: policy.pbkdf2Iterations
+        )
+        var committed = false
+        defer {
+            newDerived.vaultWrappingKey.wipe()
+            if !committed { newDerived.reuseHMACKey.wipe() }
+        }
+
+        let newWrappedDEK = try VaultCryptoEngine.sealAESGCM(
+            plaintext: activeDEKBytes,
+            key: newDerived.vaultWrappingKey,
+            aad: Self.dekAAD(vaultID: currentVaultID)
+        )
+        let newKeyVerifier = try VaultCryptoEngine.sealAESGCM(
+            plaintext: Self.verifierPlaintext(vaultID: currentVaultID),
+            key: dek,
+            aad: Self.verifierAAD(vaultID: currentVaultID)
+        )
+        let encryptedRecords = try encryptAllItems(decryptedItems, vaultID: currentVaultID, vaultDEK: dek)
+
+        let updatedFile = EncryptedVaultFile(
+            version: EncryptedVaultFile.currentVersion,
+            vaultID: currentVaultID,
+            kdfAlgorithm: EncryptedVaultFile.defaultKDFAlgorithm,
+            kdfIterations: policy.pbkdf2Iterations,
+            saltBase64: newSalt.base64EncodedString(),
+            wrappedVaultDEK: newWrappedDEK,
+            keyVerifier: newKeyVerifier,
+            items: encryptedRecords,
+            rsaRecoveryEnvelope: file.rsaRecoveryEnvelope
+        )
+        try writeVaultFileAtomically(updatedFile)
+
+        // Sync biometric reuse key if biometrics were enabled.
+        if let existingBioDEK = try? keychain.loadSecret(account: Self.biometricDEKAccount(for: currentVaultID)),
+           !existingBioDEK.isEmpty {
+            var mutableExisting = existingBioDEK
+            Self.zeroize(&mutableExisting)
+            var newReuseBytes = newDerived.reuseHMACKey.copyData()
+            defer { Self.zeroize(&newReuseBytes) }
+            try keychain.storeSecret(newReuseBytes, account: Self.biometricReuseKeyAccount(for: currentVaultID))
+        }
+
+        self.reuseHMACKey?.wipe()
+        self.reuseHMACKey = newDerived.reuseHMACKey
+        self.persistedHeader = header(from: updatedFile)
+        self.lastActivityAt = Date()
+        committed = true
+    }
+
     // MARK: - Watchtower Blinded Reuse Fingerprinting
 
     /// Computes a vault-scoped blinded `HMAC-SHA256` fingerprint of `password` using the unlocked

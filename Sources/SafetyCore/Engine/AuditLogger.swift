@@ -44,6 +44,24 @@ public actor AuditLogger {
         try appendBatch([record])
     }
 
+    /// Pre-flight writability verification so `SafetyEngine` fails closed before moving files to Trash
+    /// if the audit log directory cannot persist Undo metadata (e.g., disk full or read-only directory).
+    public func verifyWritable() throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: auditDirectory.path) {
+            try fm.createDirectory(at: auditDirectory, withIntermediateDirectories: true)
+        }
+        let probeURL = auditDirectory.appendingPathComponent(".write-probe.\(UUID().uuidString)")
+        let fd = probeURL.path.withCString { cPath in
+            Darwin.open(cPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        }
+        guard fd >= 0 else {
+            throw POSIXErrno(errno)
+        }
+        Darwin.close(fd)
+        try? fm.removeItem(at: probeURL)
+    }
+
     public func appendBatch(_ newRecords: [AuditRecord]) throws {
         guard !newRecords.isEmpty else { return }
 

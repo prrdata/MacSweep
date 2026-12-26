@@ -11,40 +11,7 @@ struct SimilarPhotosView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("Similar Photos (On-Device Apple Vision Neural Engine)", systemImage: "photo.stack.fill")
-                        .font(.headline)
-                        .foregroundStyle(.pink)
-                    Spacer()
-                    if let res = viewModel.snapshot?.similarPhotos, res.analyzedImageCount > 0 {
-                        Text("Analyzed \(res.analyzedImageCount) photos • \(res.groups.count) cluster(s) • \(ByteCountFormatter.string(fromByteCount: Int64(min(res.totalReclaimableBytes, UInt64(Int64.max))), countStyle: .file)) reclaimable")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                HStack(spacing: 12) {
-                    Text("100% offline Apple Neural Engine feature prints. Keep-One Guardrail prevents deleting every photo in a cluster.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Scan Photos") {
-                        viewModel.scanModule(.similarPhotos)
-                    }
-                    .disabled(viewModel.isScanning)
-                    Button("Select Non-Best Shots") {
-                        viewModel.selectSimilarPhotosKeepingBest()
-                    }
-                    .disabled(groups.isEmpty)
-                    Button("Clear") {
-                        viewModel.clearSelection()
-                    }
-                    .disabled(viewModel.selectedItemIDs.isEmpty)
-                }
-            }
-            .padding(14)
-
+            headerBar
             Divider()
 
             if groups.isEmpty && (viewModel.snapshot?.similarPhotos.analyzedImageCount ?? 0) == 0 {
@@ -57,61 +24,148 @@ struct SimilarPhotosView: View {
                         viewModel.scanModule(.similarPhotos)
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(CalmTheme.accent)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CalmTheme.canvas)
             } else if groups.isEmpty {
                 ContentUnavailableView(
                     "No Visually Similar Clusters Found",
                     systemImage: "checkmark.circle",
                     description: Text("No near-identical or burst photos exceeded the Vision similarity threshold.")
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CalmTheme.canvas)
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 16) {
+                    LazyVStack(alignment: .leading, spacing: 14) {
                         ForEach(groups) { group in
-                            GroupBox {
-                                ScrollView(.horizontal, showsIndicators: true) {
-                                    HStack(spacing: 14) {
-                                        ForEach(group.photos) { photo in
-                                            SimilarPhotoCard(
-                                                photo: photo,
-                                                isSelected: viewModel.isSelected(photo.scanItem),
-                                                onToggle: { viewModel.toggleSelection(for: photo.scanItem) },
-                                                onReveal: { viewModel.revealInFinder(path: photo.scanItem.path) }
-                                            )
-                                        }
+                            CalmCard(padding: 14) {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    HStack(spacing: 8) {
+                                        Text("\(group.photos.count) visually similar photos")
+                                            .font(CalmTheme.Typography.sectionHeader)
+                                            .foregroundStyle(.primary)
+
+                                        CalmBadge(
+                                            text: "~\(group.averageSimilarityPercent)% match",
+                                            tint: CalmTheme.muted
+                                        )
+
+                                        Spacer()
+
+                                        CalmBadge(
+                                            text: "\(group.formattedReclaimable) reclaimable",
+                                            tint: CalmTheme.accent
+                                        )
                                     }
-                                    .padding(6)
-                                }
-                            } label: {
-                                HStack {
-                                    Text("\(group.photos.count) visually similar photos • ~\(group.averageSimilarityPercent)% match • \(group.formattedReclaimable) reclaimable")
-                                        .font(.caption).fontWeight(.semibold)
-                                    Spacer()
+
+                                    ScrollView(.horizontal, showsIndicators: true) {
+                                        HStack(spacing: 12) {
+                                            ForEach(group.photos) { photo in
+                                                SimilarPhotoCard(
+                                                    photo: photo,
+                                                    isSelected: viewModel.isSelected(photo.scanItem),
+                                                    onToggle: { viewModel.toggleSelection(for: photo.scanItem) },
+                                                    onReveal: { viewModel.revealInFinder(path: photo.scanItem.path) }
+                                                )
+                                            }
+                                        }
+                                        .padding(.bottom, 4)
+                                    }
                                 }
                             }
                         }
                     }
-                    .padding(16)
+                    .padding(20)
                 }
+                .background(CalmTheme.canvas)
             }
 
             Divider()
-            HStack {
-                Text("\(viewModel.selectedItems.count) item(s) selected • \(ByteCountFormatter.string(fromByteCount: Int64(min(viewModel.selectedTotalBytes, UInt64(Int64.max))), countStyle: .file))")
-                    .font(.callout).fontWeight(.medium)
-                Spacer()
-                Button {
-                    viewModel.runDryRunPreview()
-                } label: {
-                    Label("Dry-Run Preview...", systemImage: "eye")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(viewModel.selectedItems.isEmpty || viewModel.isExecuting)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(.bar)
+            actionFooter
         }
+    }
+
+    private var headerBar: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                AppleIconBadge(
+                    systemImage: "photo.stack.fill",
+                    tint: CalmTheme.accent,
+                    size: 30
+                )
+                CalmPageHeader(
+                    title: "Similar Photos",
+                    subtitle: "100% offline Apple Vision Neural Engine · Keep-One Guardrail prevents emptying any cluster"
+                )
+                Spacer()
+                if let res = viewModel.snapshot?.similarPhotos, res.analyzedImageCount > 0 {
+                    let reclaimable = ByteCountFormatter.string(
+                        fromByteCount: Int64(min(res.totalReclaimableBytes, UInt64(Int64.max))),
+                        countStyle: .file
+                    )
+                    CalmBadge(
+                        text: "\(res.analyzedImageCount) photos · \(res.groups.count) cluster(s) · \(reclaimable) reclaimable",
+                        tint: CalmTheme.accent
+                    )
+                }
+            }
+
+            HStack(spacing: 10) {
+                CalmBadge(
+                    text: "Keep-One Guardrail Active",
+                    systemImage: "checkmark.shield",
+                    tint: CalmTheme.safe
+                )
+
+                Spacer()
+
+                Button("Scan Photos") {
+                    viewModel.scanModule(.similarPhotos)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.isScanning)
+
+                Button("Select Non-Best Shots") {
+                    viewModel.selectSimilarPhotosKeepingBest()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(groups.isEmpty)
+
+                Button("Clear") {
+                    viewModel.clearSelection()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.selectedItemIDs.isEmpty)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(CalmTheme.surface)
+    }
+
+    private var actionFooter: some View {
+        HStack {
+            Text("\(viewModel.selectedItems.count) item(s) selected · \(ByteCountFormatter.string(fromByteCount: Int64(min(viewModel.selectedTotalBytes, UInt64(Int64.max))), countStyle: .file))")
+                .font(CalmTheme.Typography.rowTitle.monospacedDigit())
+                .foregroundStyle(.primary)
+            Spacer()
+            Button {
+                viewModel.runDryRunPreview()
+            } label: {
+                Label("Dry-Run Preview...", systemImage: "eye")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(CalmTheme.accent)
+            .disabled(viewModel.selectedItems.isEmpty || viewModel.isExecuting)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(CalmTheme.surface)
     }
 }
 
@@ -122,52 +176,63 @@ private struct SimilarPhotoCard: View {
     let onReveal: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .topLeading) {
-                PhotoThumbnailView(path: photo.scanItem.path, size: 132)
+                PhotoThumbnailView(path: photo.scanItem.path, size: 136)
+
                 if photo.isSuggestedBest {
-                    Text("Best Shot")
-                        .font(.caption2).fontWeight(.bold)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.green.opacity(0.9), in: Capsule())
-                        .padding(6)
+                    CalmBadge(
+                        text: "Best Shot",
+                        systemImage: "sparkles",
+                        tint: CalmTheme.safe
+                    )
+                    .background(CalmTheme.surface.opacity(0.92), in: Capsule())
+                    .overlay(Capsule().strokeBorder(CalmTheme.border, lineWidth: 0.5))
+                    .padding(6)
                 } else {
-                    Text("\(photo.similarityPercent)% match")
-                        .font(.caption2).fontWeight(.bold)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.black.opacity(0.65), in: Capsule())
-                        .padding(6)
+                    CalmBadge(
+                        text: "\(photo.similarityPercent)% match",
+                        tint: CalmTheme.muted
+                    )
+                    .background(CalmTheme.surface.opacity(0.92), in: Capsule())
+                    .overlay(Capsule().strokeBorder(CalmTheme.border, lineWidth: 0.5))
+                    .padding(6)
                 }
             }
 
             HStack(spacing: 6) {
                 Toggle(isOn: Binding(get: { isSelected }, set: { _ in onToggle() })) {
                     Text(photo.scanItem.displayName)
-                        .font(.caption).fontWeight(.medium)
+                        .font(CalmTheme.Typography.caption)
+                        .fontWeight(.medium)
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                 }
                 .toggleStyle(.checkbox)
                 .disabled(!photo.scanItem.isSelectableForTrash)
             }
 
-            HStack {
-                Text("\(photo.resolutionLabel) • \(photo.scanItem.formattedSize)")
-                    .font(.caption2.monospacedDigit())
+            HStack(spacing: 6) {
+                Text("\(photo.resolutionLabel) · \(photo.scanItem.formattedSize)")
+                    .font(CalmTheme.Typography.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
                 Button("Reveal", action: onReveal)
-                    .buttonStyle(.link)
-                    .font(.caption2)
+                    .buttonStyle(.plain)
+                    .font(CalmTheme.Typography.caption)
+                    .foregroundStyle(CalmTheme.accent)
             }
         }
-        .frame(width: 146)
+        .frame(width: 152)
         .padding(8)
-        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .background(
+            isSelected ? CalmTheme.accent.opacity(0.08) : CalmTheme.heroSurface,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(isSelected ? CalmTheme.accent : CalmTheme.border, lineWidth: isSelected ? 1.5 : 0.75)
         )
     }
 }

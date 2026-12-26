@@ -6,11 +6,14 @@ struct AppUninstallerView: View {
     @Bindable var viewModel: AppViewModel
     @State private var searchText: String = ""
 
+    private var allApps: [InstalledAppGroup] {
+        viewModel.snapshot?.appUninstaller.apps ?? []
+    }
+
     private var apps: [InstalledAppGroup] {
-        let all = viewModel.snapshot?.appUninstaller.apps ?? []
-        guard !searchText.isEmpty else { return all }
+        guard !searchText.isEmpty else { return allApps }
         let q = searchText.lowercased()
-        return all.filter {
+        return allApps.filter {
             $0.displayName.lowercased().contains(q)
                 || $0.bundleIdentifier.lowercased().contains(q)
         }
@@ -22,131 +25,208 @@ struct AppUninstallerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if apps.isEmpty && (viewModel.snapshot?.appUninstaller.apps.isEmpty ?? true) {
+            if allApps.isEmpty {
                 ContentUnavailableView {
-                    Label("Inspect Installed Applications", systemImage: "shippingbox")
+                    Label("App Uninstaller", systemImage: "shippingbox")
                 } description: {
-                    Text("Discovers .app bundles alongside support, cache, preference, container, and LaunchAgent files. Supports both Uninstall and App Reset (clear state while keeping the app).")
+                    Text("Inspect installed apps alongside their support files, caches, preferences, and containers. Uninstall cleanly or reset an app while keeping it installed.")
                 } actions: {
                     Button("Scan Applications") {
                         viewModel.scanModule(.appUninstaller)
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(CalmTheme.accent)
+                    .disabled(viewModel.isScanning)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CalmTheme.canvas)
             } else {
                 HSplitView {
-                    VStack(spacing: 0) {
-                        HStack {
-                            TextField("Search apps...", text: $searchText)
-                                .textFieldStyle(.roundedBorder)
-                            Button {
-                                viewModel.scanModule(.appUninstaller)
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .help("Rescan Applications")
-                        }
-                        .padding(10)
+                    appSidebar
+                        .frame(minWidth: 270, idealWidth: 310)
 
-                        List(apps, selection: $viewModel.selectedAppID) { app in
-                            HStack(spacing: 10) {
-                                FileIconView(path: app.appItem.path, size: 28)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(app.displayName).fontWeight(.medium)
-                                        if app.isRunning {
-                                            Text("Running")
-                                                .font(.caption2)
-                                                .foregroundStyle(.red)
-                                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                                .background(Color.red.opacity(0.14), in: Capsule())
-                                        } else if app.isSystemApp {
-                                            Text("System")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                                .background(.quaternary, in: Capsule())
-                                        }
-                                    }
-                                    Text(app.bundleIdentifier)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Text(app.formattedTotalSize)
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            .tag(app.id)
-                        }
-                    }
-                    .frame(minWidth: 280, idealWidth: 320)
-
-                    if let group = selectedGroup {
-                        VStack(alignment: .leading, spacing: 0) {
-                            HStack(spacing: 12) {
-                                FileIconView(path: group.appItem.path, size: 42)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("\(group.displayName) \(group.version.map { "v\($0)" } ?? "")")
-                                        .font(.title3).fontWeight(.bold)
-                                    Text("\(group.bundleIdentifier) • \(group.allItems.count) item(s) • \(group.formattedTotalSize)")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if group.isRunning {
-                                    Button("Quit App to Unlock") {
-                                        viewModel.quitRunningApp(bundleIdentifier: group.bundleIdentifier)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .tint(.red)
-                                } else if !group.isSystemApp && !group.associatedItems.isEmpty {
-                                    Button {
-                                        viewModel.selectAppReset(for: group)
-                                    } label: {
-                                        Label("App Reset (Keep App)", systemImage: "arrow.counterclockwise")
-                                    }
-                                    .controlSize(.small)
-                                }
-                            }
-                            .padding(14)
-
-                            Divider()
-
-                            List(group.allItems) { item in
-                                ScanItemRow(
-                                    item: item,
-                                    isSelected: viewModel.isSelected(item),
-                                    onToggle: { viewModel.toggleSelection(for: item) },
-                                    onReveal: { viewModel.revealInFinder(path: item.path) },
-                                    onCopyPath: { viewModel.copyToPasteboard(item.path) },
-                                    onQuitRunningApp: { bid in viewModel.quitRunningApp(bundleIdentifier: bid) }
-                                )
-                            }
-                        }
+                    appDetailPane
                         .frame(minWidth: 440)
-                    } else {
-                        ContentUnavailableView("Select an Application", systemImage: "app.dashed")
-                    }
                 }
             }
 
             Divider()
-            HStack {
-                Text("Explicit per-item selection required • \(viewModel.selectedItems.count) item(s) queued")
-                    .font(.callout)
-                Spacer()
-                Button {
-                    viewModel.runDryRunPreview()
-                } label: {
-                    Label("Dry-Run Preview...", systemImage: "eye")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(viewModel.selectedItems.isEmpty || viewModel.isExecuting)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(.bar)
+            actionFooter
         }
+    }
+
+    private var appSidebar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                TextField("Search apps", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+
+                Button {
+                    viewModel.scanModule(.appUninstaller)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .help("Rescan Applications")
+                .disabled(viewModel.isScanning)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(.bar)
+
+            Divider()
+
+            if apps.isEmpty {
+                ContentUnavailableView(
+                    "No Matching Apps",
+                    systemImage: "magnifyingglass",
+                    description: Text("Try a different app name or bundle ID.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CalmTheme.canvas)
+            } else {
+                List(apps, selection: $viewModel.selectedAppID) { app in
+                    HStack(spacing: 10) {
+                        FileIconView(path: app.appItem.path, size: 30)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(app.displayName)
+                                    .font(CalmTheme.Typography.rowTitle)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+
+                                if app.isRunning {
+                                    CalmBadge(text: "Running", tint: CalmTheme.alert)
+                                } else if app.isSystemApp {
+                                    CalmBadge(text: "System", tint: CalmTheme.muted)
+                                }
+                            }
+
+                            Text(app.bundleIdentifier)
+                                .font(CalmTheme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Text(app.formattedTotalSize)
+                            .font(CalmTheme.Typography.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 3)
+                    .tag(app.id)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var appDetailPane: some View {
+        if let group = selectedGroup {
+            let itemCount = group.allItems.count
+            let titleText = group.version.flatMap { $0.isEmpty ? nil : "\(group.displayName) v\($0)" } ?? group.displayName
+            let subtitleText = "\(group.bundleIdentifier) • \(itemCount) \(itemCount == 1 ? "item" : "items") • \(group.formattedTotalSize)"
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 14) {
+                    FileIconView(path: group.appItem.path, size: 42)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .center, spacing: 8) {
+                            CalmPageHeader(title: titleText)
+                            if group.isRunning {
+                                CalmBadge(text: "Running", tint: CalmTheme.alert)
+                            } else if group.isSystemApp {
+                                CalmBadge(text: "System", tint: CalmTheme.muted)
+                            }
+                        }
+                        Text(subtitleText)
+                            .font(CalmTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 12)
+
+                    if group.isRunning {
+                        Button("Quit App to Unlock") {
+                            viewModel.quitRunningApp(bundleIdentifier: group.bundleIdentifier)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(CalmTheme.alert)
+                    } else if !group.isSystemApp && !group.associatedItems.isEmpty {
+                        Button {
+                            viewModel.selectAppReset(for: group)
+                        } label: {
+                            Label("App Reset (Keep App)", systemImage: "arrow.counterclockwise")
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .tint(CalmTheme.accent)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.bar)
+
+                Divider()
+
+                List(group.allItems) { item in
+                    ScanItemRow(
+                        item: item,
+                        isSelected: viewModel.isSelected(item),
+                        onToggle: { viewModel.toggleSelection(for: item) },
+                        onReveal: { viewModel.revealInFinder(path: item.path) },
+                        onCopyPath: { viewModel.copyToPasteboard(item.path) },
+                        onQuitRunningApp: { bid in viewModel.quitRunningApp(bundleIdentifier: bid) }
+                    )
+                }
+            }
+        } else {
+            ContentUnavailableView(
+                "Select an Application",
+                systemImage: "app.dashed",
+                description: Text("Choose an app on the left to inspect its bundle and support files.")
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(CalmTheme.canvas)
+        }
+    }
+
+    private var actionFooter: some View {
+        let count = viewModel.selectedItems.count
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(count) \(count == 1 ? "item" : "items") selected • \(formattedBytes(viewModel.selectedTotalBytes))")
+                    .font(CalmTheme.Typography.rowTitle.monospacedDigit())
+                    .foregroundStyle(.primary)
+                Text("Select individual files to uninstall or reset an app. Nothing is pre-selected.")
+                    .font(CalmTheme.Typography.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Clear") {
+                viewModel.clearSelection()
+            }
+            .disabled(viewModel.selectedItemIDs.isEmpty)
+            Button {
+                viewModel.runDryRunPreview()
+            } label: {
+                Label("Dry-Run Preview...", systemImage: "eye")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(CalmTheme.accent)
+            .disabled(viewModel.selectedItems.isEmpty || viewModel.isExecuting)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    private func formattedBytes(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(
+            fromByteCount: Int64(min(bytes, UInt64(Int64.max))),
+            countStyle: .file
+        )
     }
 }
