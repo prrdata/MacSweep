@@ -151,7 +151,7 @@ struct DashboardView: View {
                         .frame(height: 50)
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Label("Battery", systemImage: health.isCharging ? "battery.100.bolt" : "battery.75")
+                        Label("Battery", systemImage: batterySymbolName(percent: battery, isCharging: health.isCharging))
                             .font(CalmTheme.Typography.rowTitle)
                             .foregroundStyle(.primary)
                         Text("\(battery)%")
@@ -232,14 +232,14 @@ struct DashboardView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(viewModel.isScanning)
+                .disabled(viewModel.isScanning || viewModel.isExecuting)
 
                 Button("Duplicates") {
                     viewModel.selectExternalVolume(vol, andScan: .duplicates)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(viewModel.isScanning)
+                .disabled(viewModel.isScanning || viewModel.isExecuting)
             }
         }
     }
@@ -249,7 +249,8 @@ struct DashboardView: View {
             + (viewModel.snapshot?.developerCaches.totalSelectableBytes ?? 0)
             + (viewModel.snapshot?.appSafeCaches.totalSelectableBytes ?? 0)
         let suspiciousCount = viewModel.snapshot?.securityAudit.suspiciousCount ?? 0
-        let compromisedCount = viewModel.vaultViewModel.watchtowerSummary?.compromisedCount ?? 0
+        let vaultUnlocked = viewModel.vaultViewModel.isUnlocked
+        let compromisedCount = vaultUnlocked ? (viewModel.vaultViewModel.watchtowerSummary?.compromisedCount ?? 0) : 0
 
         return VStack(alignment: .leading, spacing: 8) {
             Text("Overview")
@@ -300,14 +301,14 @@ struct DashboardView: View {
 
                 MetricCardButton(
                     title: "Password Vault",
-                    value: viewModel.vaultViewModel.isUnlocked
+                    value: vaultUnlocked
                         ? "\(viewModel.vaultViewModel.watchtowerSummary?.overallScore ?? 100)/100"
                         : (viewModel.vaultViewModel.isInitialized ? "Locked" : "Set Up"),
-                    subtitle: viewModel.vaultViewModel.isUnlocked
+                    subtitle: vaultUnlocked
                         ? "\(compromisedCount) compromised · \(viewModel.vaultViewModel.items.count) logins"
                         : "AES-256-GCM · Watchtower",
                     systemImage: "key.viewfinder",
-                    tint: compromisedCount > 0 ? CalmTheme.alert : CalmTheme.accent
+                    tint: (vaultUnlocked && compromisedCount > 0) ? CalmTheme.alert : CalmTheme.accent
                 ) { viewModel.selectedSection = .passwordVault }
 
                 MetricCardButton(
@@ -440,13 +441,26 @@ struct DashboardView: View {
                         viewModel.switchToLiveUserHome()
                     }
                     .controlSize(.small)
+                    .disabled(viewModel.isScanning || viewModel.isExecuting)
                 } else {
                     Button("Launch Demo Sandbox") {
                         viewModel.switchToSandboxDemo()
                     }
                     .controlSize(.small)
+                    .disabled(viewModel.isScanning || viewModel.isExecuting)
                 }
             }
+        }
+    }
+
+    private func batterySymbolName(percent: Int, isCharging: Bool) -> String {
+        if isCharging { return "battery.100.bolt" }
+        switch percent {
+        case 88...: return "battery.100"
+        case 63..<88: return "battery.75"
+        case 38..<63: return "battery.50"
+        case 13..<38: return "battery.25"
+        default: return "battery.0"
         }
     }
 

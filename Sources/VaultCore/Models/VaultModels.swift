@@ -120,11 +120,7 @@ public struct VaultItem: Identifiable, Codable, Sendable, Equatable {
     public var passwordHistory: [PasswordHistoryEntry]
 
     public var normalizedDomain: String? {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let withScheme = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
-        guard let host = URL(string: withScheme)?.host?.lowercased() else { return nil }
-        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        PasswordRotationAdvisor.extractSafeNormalizedHost(from: urlString)
     }
 
     public var hasTwoFactorConfigured: Bool {

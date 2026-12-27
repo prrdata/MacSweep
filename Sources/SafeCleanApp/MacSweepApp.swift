@@ -5,7 +5,7 @@ struct MacSweepApp: App {
     @State private var viewModel = AppViewModel()
 
     var body: some Scene {
-        WindowGroup("MacSweep", id: "main") {
+        Window("MacSweep", id: "main") {
             ContentView(viewModel: viewModel)
                 .tint(CalmTheme.accent)
                 .frame(minWidth: 1020, minHeight: 680)

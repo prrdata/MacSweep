@@ -132,8 +132,10 @@ struct ActivityLogView: View {
                     Text(f.rawValue).tag(f)
                 }
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .frame(maxWidth: 560)
+            .accessibilityLabel("Filter audit events")
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)

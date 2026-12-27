@@ -101,6 +101,7 @@ public enum SystemHealthInspector {
     private static func readUsedMemoryBytes() -> UInt64? {
         var pageSize: vm_size_t = 0
         let hostPort = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, hostPort) }
         guard host_page_size(hostPort, &pageSize) == KERN_SUCCESS else { return nil }
 
         var stats = vm_statistics64_data_t()

@@ -22,7 +22,7 @@ struct OrphanedLeftoversView: View {
             headerBar
             Divider()
 
-            if viewModel.snapshot == nil {
+            if !viewModel.scannedSections.contains(.orphanedLeftovers) {
                 ContentUnavailableView {
                     Label("Orphaned Leftovers", systemImage: "tray.and.arrow.up")
                 } description: {
@@ -101,7 +101,7 @@ struct OrphanedLeftoversView: View {
                 Button("Clear") {
                     viewModel.clearSelection()
                 }
-                .disabled(viewModel.selectedItemIDs.isEmpty)
+                .disabled(viewModel.selectedItems.isEmpty)
             }
         }
         .padding(.horizontal, 16)

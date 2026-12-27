@@ -54,6 +54,9 @@ public struct DuplicateFileFinder: Sendable {
     public let environment: ScanEnvironment
     public let safetyEngine: SafetyEngine
 
+    public static let maxTraversalDepth: Int = 32
+    public static let maxIndexedCandidates: Int = 100_000
+
     public init(environment: ScanEnvironment, safetyEngine: SafetyEngine) {
         self.environment = environment
         self.safetyEngine = safetyEngine
@@ -69,20 +72,58 @@ public struct DuplicateFileFinder: Sendable {
     public func scan() async throws -> DuplicateScanResult {
         var diagnostics: [ScanDiagnostic] = []
         var bySize: [UInt64: [FileCandidate]] = [:]
+        var seenPaths: Set<String> = []
         var scannedCount = 0
+        var indexedCandidateCount = 0
+        var reachedCap = false
+
+        let normHome = PathCanonicalizer.normalizeExistingRoot(environment.homeDirectory.path)
 
         // Stage 1: Collect regular files >= threshold, never following symlinks or iCloud placeholders.
         for rootURL in environment.duplicateScanRoots {
             try Task.checkCancellation()
-            guard FileManager.default.fileExists(atPath: rootURL.path) else { continue }
-            let normRoot = PathCanonicalizer.normalizeExistingRoot(rootURL.path)
+            if reachedCap { break }
+
+            let normRoot: String
+            switch ScanEnvironment.verifyDirectoryRootNoSymlink(at: rootURL.path, relativeTo: normHome) {
+            case .directory(let verified):
+                normRoot = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to scan symlinked duplicate root (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .permissionDenied(let deniedPath, let detail):
+                diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+                continue
+            case .missing, .notADirectory:
+                continue
+            }
 
             try collectCandidates(
                 currentPath: normRoot,
                 allowedRoot: normRoot,
+                depth: 0,
                 bySize: &bySize,
+                seenPaths: &seenPaths,
                 diagnostics: &diagnostics,
-                scannedCount: &scannedCount
+                scannedCount: &scannedCount,
+                indexedCandidateCount: &indexedCandidateCount,
+                reachedCap: &reachedCap
+            )
+        }
+
+        if reachedCap {
+            diagnostics.append(
+                ScanDiagnostic(
+                    path: environment.duplicateScanRoots.first?.path ?? "",
+                    severity: .info,
+                    message: "Capped duplicate scan at \(Self.maxIndexedCandidates) candidate files to keep memory bounded"
+                )
             )
         }
 
@@ -167,7 +208,7 @@ public struct DuplicateFileFinder: Sendable {
         return DuplicateScanResult(groups: groups, diagnostics: diagnostics, scannedFileCount: scannedCount)
     }
 
-    /// Safety guardrail: returns any duplicate group where ALL copies were selected for removal,
+    /// Safety guardrail: returns any duplicate group where ALL copies were selected for removal (by UUID),
     /// preventing accidental deletion of the last remaining copy.
     public static func groupsViolatingKeepOneInvariant(
         selectedIDs: Set<UUID>,
@@ -179,14 +220,37 @@ public struct DuplicateFileFinder: Sendable {
         }
     }
 
+    /// Safety guardrail: returns any duplicate group where ALL copies are targeted for removal by canonical path,
+    /// protecting Keep-One even when copies are selected from different modules or across case variants.
+    public static func groupsViolatingKeepOneByPath(
+        selectedPaths: Set<String>,
+        groups: [DuplicateGroup]
+    ) -> [DuplicateGroup] {
+        let selectedKeys = Set(selectedPaths.map { PathCanonicalizer.canonicalCompareKey($0) })
+        return groups.filter { group in
+            let groupKeys = Set(group.items.map { PathCanonicalizer.canonicalCompareKey($0.path) })
+            return !groupKeys.isEmpty && groupKeys.isSubset(of: selectedKeys)
+        }
+    }
+
     private func collectCandidates(
         currentPath: String,
         allowedRoot: String,
+        depth: Int,
         bySize: inout [UInt64: [FileCandidate]],
+        seenPaths: inout Set<String>,
         diagnostics: inout [ScanDiagnostic],
-        scannedCount: inout Int
+        scannedCount: inout Int,
+        indexedCandidateCount: inout Int,
+        reachedCap: inout Bool
     ) throws {
         try Task.checkCancellation()
+        guard depth <= Self.maxTraversalDepth else { return }
+        if indexedCandidateCount >= Self.maxIndexedCandidates {
+            reachedCap = true
+            return
+        }
+
         let entries: [BulkDirEntry]
         switch FastDirectoryWalker.listDirectory(at: currentPath) {
         case .success(let list):
@@ -199,25 +263,38 @@ public struct DuplicateFileFinder: Sendable {
 
         for entry in entries {
             try Task.checkCancellation()
+            if indexedCandidateCount >= Self.maxIndexedCandidates {
+                reachedCap = true
+                return
+            }
+
             let name = entry.name
             let childPath = currentPath + "/" + name
-            if isExcluded(name: name, fullPath: childPath) { continue }
+            if environment.isPathExcluded(name: name, fullPath: childPath) { continue }
             if entry.entryType == .symlink || entry.isDataless { continue }
 
             if entry.entryType == .directory {
-                if name.hasSuffix(".app") || name.hasSuffix(".photoslibrary") || name.hasSuffix(".musiclibrary") {
+                if ScanEnvironment.isOpaquePackageDirectory(name: name) {
                     continue
                 }
                 try collectCandidates(
                     currentPath: childPath,
                     allowedRoot: allowedRoot,
+                    depth: depth + 1,
                     bySize: &bySize,
+                    seenPaths: &seenPaths,
                     diagnostics: &diagnostics,
-                    scannedCount: &scannedCount
+                    scannedCount: &scannedCount,
+                    indexedCandidateCount: &indexedCandidateCount,
+                    reachedCap: &reachedCap
                 )
             } else if entry.entryType == .regularFile {
+                let compareKey = PathCanonicalizer.canonicalCompareKey(childPath)
+                guard seenPaths.insert(compareKey).inserted else { continue }
+
                 scannedCount += 1
                 guard entry.sizeBytes >= environment.duplicateMinSizeBytes else { continue }
+                indexedCandidateCount += 1
                 bySize[entry.sizeBytes, default: []].append(
                     FileCandidate(
                         path: childPath,
@@ -228,16 +305,5 @@ public struct DuplicateFileFinder: Sendable {
                 )
             }
         }
-    }
-
-    private func isExcluded(name: String, fullPath: String) -> Bool {
-        for pattern in environment.excludedPathPatterns {
-            let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if name == trimmed { return true }
-            if trimmed.hasPrefix(".") && name.lowercased().hasSuffix(trimmed.lowercased()) { return true }
-            if fullPath.contains("/" + trimmed + "/") || fullPath.hasSuffix("/" + trimmed) { return true }
-        }
-        return false
     }
 }

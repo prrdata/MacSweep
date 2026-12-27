@@ -76,24 +76,52 @@ public struct SpaceLensAnalyzer: Sendable {
 
     public func analyze(rootOverride: URL? = nil) async throws -> SpaceLensResult {
         let targetURL = rootOverride ?? environment.spaceLensRoot
-        guard FileManager.default.fileExists(atPath: targetURL.path) else {
+        var diagnostics: [ScanDiagnostic] = []
+
+        let normRoot: String
+        switch ScanEnvironment.verifyDirectoryRootNoSymlink(at: targetURL.path) {
+        case .directory(let verified):
+            normRoot = verified
+        case .symlinkBlocked(let blockedPath, let rawTarget):
+            diagnostics.append(
+                ScanDiagnostic(
+                    path: blockedPath,
+                    severity: .warning,
+                    message: "Refused to traverse symlinked Space Lens root (target: '\(rawTarget ?? "unknown")')"
+                )
+            )
+            return SpaceLensResult(rootNode: nil, diagnostics: diagnostics)
+        case .permissionDenied(let deniedPath, let detail):
+            diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+            return SpaceLensResult(rootNode: nil, diagnostics: diagnostics)
+        case .missing, .notADirectory:
             return SpaceLensResult(rootNode: nil, diagnostics: [])
         }
-        let normRoot = PathCanonicalizer.normalizeExistingRoot(targetURL.path)
-        var diagnostics: [ScanDiagnostic] = []
+
+        guard case .success(let rootStat) = POSIXInspector.lstatPath(normRoot) else {
+            return SpaceLensResult(rootNode: nil, diagnostics: diagnostics)
+        }
+
         let node = try buildNode(
             path: normRoot,
             name: URL(fileURLWithPath: normRoot).lastPathComponent,
             depth: 0,
+            rootDeviceID: rootStat.deviceID,
             diagnostics: &diagnostics
         )
         return SpaceLensResult(rootNode: node, diagnostics: diagnostics)
+    }
+
+    private static func saturatingAdd(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? UInt64.max : sum
     }
 
     private func buildNode(
         path: String,
         name: String,
         depth: Int,
+        rootDeviceID: UInt64,
         diagnostics: inout [ScanDiagnostic]
     ) throws -> SpaceNode? {
         try Task.checkCancellation()
@@ -103,8 +131,13 @@ public struct SpaceLensAnalyzer: Sendable {
             return nil
         }
 
-        // Never follow symlinks or trigger iCloud downloads.
-        if st.entryType == .symlink || st.isDataless {
+        // Stay strictly within the root volume's st_dev (do not cross nested mount points).
+        if st.deviceID != rootDeviceID {
+            return nil
+        }
+
+        // Never follow symlinks, APFS firmlinks, or trigger iCloud downloads.
+        if st.entryType == .symlink || st.isDataless || st.isFirmlink {
             return nil
         }
 
@@ -135,17 +168,35 @@ public struct SpaceLensAnalyzer: Sendable {
             return nil
         }
 
+        let maxRetainedChildren = 60
+        let trimWatermark = 120
+
         var totalBytes: UInt64 = 0
         var totalFiles = 0
         var childNodes: [SpaceNode] = []
+        var otherEntryCount = 0
+        var otherBytes: UInt64 = 0
+        var otherFileCount = 0
+
+        func foldExcessChildren() {
+            guard childNodes.count > maxRetainedChildren else { return }
+            childNodes.sort { $0.sizeBytes > $1.sizeBytes }
+            let rest = childNodes.dropFirst(maxRetainedChildren)
+            for node in rest {
+                otherEntryCount += 1
+                otherBytes = Self.saturatingAdd(otherBytes, node.sizeBytes)
+                otherFileCount += node.fileCount
+            }
+            childNodes = Array(childNodes.prefix(maxRetainedChildren))
+        }
 
         for entry in bulkEntries {
             if Self.alwaysSkippedNames.contains(entry.name) { continue }
-            if entry.entryType == .symlink || entry.isDataless { continue }
+            if entry.entryType == .symlink || entry.isDataless || entry.isFirmlink { continue }
             let childPath = path + "/" + entry.name
 
             if entry.entryType == .regularFile {
-                totalBytes &+= entry.sizeBytes
+                totalBytes = Self.saturatingAdd(totalBytes, entry.sizeBytes)
                 totalFiles += 1
                 if depth < maxRetainedDepth {
                     childNodes.append(
@@ -157,34 +208,43 @@ public struct SpaceLensAnalyzer: Sendable {
                             fileCount: 1
                         )
                     )
+                    if childNodes.count >= trimWatermark {
+                        foldExcessChildren()
+                    }
                 }
             } else if entry.entryType == .directory {
-                if let child = try buildNode(path: childPath, name: entry.name, depth: depth + 1, diagnostics: &diagnostics) {
-                    totalBytes &+= child.sizeBytes
+                if let child = try buildNode(
+                    path: childPath,
+                    name: entry.name,
+                    depth: depth + 1,
+                    rootDeviceID: rootDeviceID,
+                    diagnostics: &diagnostics
+                ) {
+                    totalBytes = Self.saturatingAdd(totalBytes, child.sizeBytes)
                     totalFiles += child.fileCount
                     if depth < maxRetainedDepth {
                         childNodes.append(child)
+                        if childNodes.count >= trimWatermark {
+                            foldExcessChildren()
+                        }
                     }
                 }
             }
         }
 
         childNodes.sort { $0.sizeBytes > $1.sizeBytes }
-        // Retain top 60 largest direct children per directory to keep SwiftUI rendering crisp.
-        if childNodes.count > 60 {
-            let top = Array(childNodes.prefix(60))
-            let rest = childNodes.dropFirst(60)
-            let otherBytes = rest.reduce(0) { $0 + $1.sizeBytes }
-            let otherCount = rest.reduce(0) { $0 + $1.fileCount }
-            childNodes = top + [
+        foldExcessChildren()
+
+        if otherEntryCount > 0 {
+            childNodes.append(
                 SpaceNode(
-                    name: "Other (\(rest.count) smaller items)",
+                    name: "Other (\(otherEntryCount) smaller items)",
                     path: path + "/__macsweep_other__",
                     isDirectory: false,
                     sizeBytes: otherBytes,
-                    fileCount: otherCount
+                    fileCount: otherFileCount
                 )
-            ]
+            )
         }
 
         return SpaceNode(

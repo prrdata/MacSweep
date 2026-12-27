@@ -38,7 +38,7 @@ struct ScanResultsView: View {
             headerBar
             Divider()
 
-            if viewModel.snapshot == nil {
+            if !viewModel.scannedSections.contains(.systemJunk) {
                 ContentUnavailableView {
                     Label("System Junk", systemImage: "sparkles")
                 } description: {
@@ -99,7 +99,7 @@ struct ScanResultsView: View {
                     subtitle: "Caches, logs, broken links, and optional Xcode build files."
                 )
                 Spacer()
-                if viewModel.snapshot != nil && !allItems.isEmpty {
+                if viewModel.scannedSections.contains(.systemJunk) && !allItems.isEmpty {
                     CalmBadge(
                         text: "\(filteredItems.count) of \(allItems.count) • \(formattedBytes(selectableJunkBytes))",
                         tint: CalmTheme.muted
@@ -149,7 +149,7 @@ struct ScanResultsView: View {
                 Button("Clear") {
                     viewModel.clearSelection()
                 }
-                .disabled(viewModel.selectedItemIDs.isEmpty)
+                .disabled(viewModel.selectedItems.isEmpty)
             }
         }
         .padding(.horizontal, 16)

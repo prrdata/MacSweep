@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Watchtower credential security auditor combining offline entropy/breach-word analysis,
@@ -30,18 +31,46 @@ public struct WatchtowerAuditor: Sendable {
         return String(decoding: hex, as: UTF8.self)
     }
 
+    /// Computes a keyed `HMAC-SHA256` reuse tag using an ephemeral per-audit 256-bit key
+    /// so `WatchtowerSummary` never carries unsalted password hashes when `reuseTagProvider == nil`.
+    private static func computeEphemeralHMACReuseTag(_ password: String, key: SymmetricKey) -> String {
+        let prefixBytes = Array("macsweep:v1:audit-reuse:".utf8)
+        let passwordUTF8 = password.utf8
+        var buffer: [UInt8] = []
+        buffer.reserveCapacity(prefixBytes.count + passwordUTF8.count)
+        buffer.append(contentsOf: prefixBytes)
+        buffer.append(contentsOf: passwordUTF8)
+        defer {
+            buffer.withUnsafeMutableBytes { buf in
+                if let base = buf.baseAddress, buf.count > 0 {
+                    _ = Darwin.memset_s(base, buf.count, 0, buf.count)
+                }
+            }
+        }
+
+        let mac = HMAC<SHA256>.authenticationCode(for: buffer, using: key)
+        var hex: [UInt8] = []
+        hex.reserveCapacity(64)
+        for byte in mac {
+            hex.append(lowercaseHexDigits[Int(byte >> 4)])
+            hex.append(lowercaseHexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: hex, as: UTF8.self)
+    }
+
     /// Runs a comprehensive Watchtower security audit across all provided vault items.
     ///
     /// - Parameters:
     ///   - items: Decrypted vault items held in memory while unlocked.
-    ///   - reuseTagProvider: Blinded HMAC (or SHA-256 fallback) tag generator used to group
-    ///     reused passwords without exposing plaintext passwords in the audit summary.
+    ///   - reuseTagProvider: Optional blinded HMAC tag generator from the unlocked vault.
+    ///     When `nil`, a fresh per-audit 256-bit ephemeral `HMAC-SHA256` key is generated
+    ///     (never unsalted SHA-256).
     ///   - allowOnlineKAnonymity: Explicit opt-in flag enabling HTTPS k-Anonymity 5-char SHA-1
     ///     prefix lookups against Have I Been Pwned (`false` = 100% offline).
     ///   - referenceDate: Reference timestamp used for staleness (`> 365 days`) and `auditedAt`.
     public func audit(
         items: [VaultItem],
-        reuseTagProvider: @Sendable (String) -> String = WatchtowerAuditor.defaultSHA256ReuseTag,
+        reuseTagProvider: (@Sendable (String) -> String)? = nil,
         allowOnlineKAnonymity: Bool = false,
         referenceDate: Date = Date()
     ) async throws -> WatchtowerSummary {
@@ -73,18 +102,26 @@ public struct WatchtowerAuditor: Sendable {
             onlineBreachCounts = [:]
         }
 
-        // 2. Group reused passwords strictly using blinded tags from `reuseTagProvider`.
+        // 2. Group reused passwords strictly using keyed HMAC tags (caller-provided or fresh per-audit 256-bit key).
+        let ephemeralReuseKey: SymmetricKey? = (reuseTagProvider == nil) ? SymmetricKey(size: .bits256) : nil
         var tagByItemID: [UUID: String] = [:]
         var tagPeerCounts: [String: Int] = [:]
         tagByItemID.reserveCapacity(items.count)
 
         for item in items where !item.password.isEmpty {
-            let tag = reuseTagProvider(item.password)
+            let tag: String
+            if let provider = reuseTagProvider {
+                tag = provider(item.password)
+            } else if let key = ephemeralReuseKey {
+                tag = Self.computeEphemeralHMACReuseTag(item.password, key: key)
+            } else {
+                continue
+            }
             tagByItemID[item.id] = tag
             tagPeerCounts[tag, default: 0] += 1
         }
 
-        // 3. Audit every item offline + merge k-Anonymity counts if enabled.
+        // 3. Audit every item offline + merge authoritative k-Anonymity counts if enabled.
         var audits: [WatchtowerItemAudit] = []
         audits.reserveCapacity(items.count)
 
@@ -99,15 +136,12 @@ public struct WatchtowerAuditor: Sendable {
             let strength = PasswordStrengthAnalyzer.analyze(item.password)
 
             let resolvedBreachCount: Int?
-            if allowOnlineKAnonymity {
-                let onlineCount = onlineBreachCounts[item.password] ?? 0
-                if onlineCount > 0 {
-                    resolvedBreachCount = onlineCount
-                } else if let existingCount = item.knownBreachCount, existingCount > 0 {
-                    resolvedBreachCount = existingCount
-                } else {
-                    resolvedBreachCount = 0
-                }
+            if allowOnlineKAnonymity, let onlineCount = onlineBreachCounts[item.password] {
+                // Trust authoritative online k-Anonymity lookup directly, clearing stale
+                // historical `item.knownBreachCount` when `onlineCount == 0`.
+                resolvedBreachCount = onlineCount
+            } else if allowOnlineKAnonymity, item.password.isEmpty {
+                resolvedBreachCount = 0
             } else {
                 resolvedBreachCount = item.knownBreachCount
             }
@@ -117,9 +151,7 @@ public struct WatchtowerAuditor: Sendable {
             let isReused = peerCount >= 2
             let reuseGroupID: String? = isReused ? tag : nil
 
-            let isCompromised = (resolvedBreachCount ?? 0) > 0
-                || (item.knownBreachCount ?? 0) > 0
-                || strength.isCommonBreachedWord
+            let isCompromised = (resolvedBreachCount ?? 0) > 0 || strength.isCommonBreachedWord
             let isWeak = strength.level <= .weak
             let isInsecureHTTP = item.usesInsecureHTTP
             let isMissing2FA = !item.hasTwoFactorConfigured

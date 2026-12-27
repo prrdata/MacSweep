@@ -76,6 +76,7 @@ public final class AppViewModel {
 
     // Scan results & selection state (nothing pre-selected by default)
     public var snapshot: FullScanSnapshot?
+    public var scannedSections: Set<SidebarSection> = []
     public var systemHealth: SystemHealthSnapshot = SystemHealthInspector.capture()
     public var selectedItemIDs: Set<UUID> = []
     public var selectedAppID: String?
@@ -123,10 +124,23 @@ public final class AppViewModel {
     public var chainVerification: AuditChainVerification?
 
     private var scanTask: Task<Void, Never>?
+    private var scanGeneration: UInt64 = 0
+    private var activePreviewContext: (workspaceMode: WorkspaceMode, selectedExternalVolumeID: String?)?
     private var sandboxProcessInspector: StaticProcessInspector?
     private var activeSandboxRootURL: URL?
     private var terminateObserver: NSObjectProtocol?
     private var volumeObservers: [NSObjectProtocol] = []
+
+    private static let externalStorageSections: Set<SidebarSection> = [
+        .spaceLens, .duplicates, .similarPhotos, .largeOldFiles,
+    ]
+    private static let smartScanSections: Set<SidebarSection> = [
+        .dashboard, .systemJunk, .devAndAppCaches, .heavyStorage, .orphanedLeftovers, .securityAudit,
+    ]
+    private static let fullScanSections: Set<SidebarSection> = [
+        .dashboard, .systemJunk, .devAndAppCaches, .heavyStorage, .orphanedLeftovers,
+        .appUninstaller, .spaceLens, .duplicates, .similarPhotos, .largeOldFiles, .securityAudit,
+    ]
 
     public init() {
         let prefs = AppPreferences.load()
@@ -166,7 +180,7 @@ public final class AppViewModel {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.performShutdownCleanup()
             }
         }
@@ -236,15 +250,27 @@ public final class AppViewModel {
            !discovered.contains(where: { $0.id == selectedID }) {
             selectedExternalVolumeID = nil
             selectedItemIDs.removeAll()
+            clearExternalStorageSlices()
+            if activePreviewContext?.selectedExternalVolumeID == selectedID {
+                activePreviewItems = []
+                activePreviewContext = nil
+                showPreviewSheet = false
+            }
             statusBanner = "Selected external drive was ejected — switched back to Macintosh HD."
         }
     }
 
     public func selectExternalVolume(_ volume: ExternalVolume?, andScan section: SidebarSection? = nil) {
+        guard !isExecuting else { return }
         let targetID = workspaceMode.isSandboxDemo ? nil : volume?.id
         if selectedExternalVolumeID != targetID {
+            cancelScan()
             selectedExternalVolumeID = targetID
             selectedItemIDs.removeAll()
+            clearExternalStorageSlices()
+            activePreviewItems = []
+            activePreviewContext = nil
+            showPreviewSheet = false
         }
         if let section {
             selectedSection = section
@@ -252,15 +278,33 @@ public final class AppViewModel {
         }
     }
 
+    private func clearExternalStorageSlices() {
+        scannedSections.subtract(Self.externalStorageSections)
+        guard var snap = snapshot else { return }
+        snap.spaceLens = SpaceLensResult(rootNode: nil, diagnostics: [])
+        snap.duplicates = DuplicateScanResult(groups: [], diagnostics: [], scannedFileCount: 0)
+        snap.similarPhotos = SimilarPhotoScanResult(groups: [], diagnostics: [], analyzedImageCount: 0)
+        snap.largeOldFiles = LargeOldIndexResult(items: [], diagnostics: [], scannedFileCount: 0, excludedCount: 0)
+        self.snapshot = snap
+    }
+
     public func setTrashWatcherEnabled(_ enabled: Bool, persist: Bool = true) {
-        trashWatcherEnabled = enabled
         if enabled {
-            trashWatcher.start { [weak self] notice in
+            let started = trashWatcher.start { [weak self] notice in
                 guard let self else { return }
                 self.pendingTrashedAppNotice = notice
                 self.statusBanner = "Detected '\(notice.appName).app' moved to Trash — click 'Scan Orphaned Leftovers' to review any remaining ~/Library files."
             }
+            if started {
+                trashWatcherEnabled = true
+            } else {
+                trashWatcherEnabled = false
+                errorBanner = "Could not monitor ~/.Trash — grant Full Disk Access in System Settings > Privacy & Security, then try enabling the Trash Watcher again."
+                persistPreferences()
+                return
+            }
         } else {
+            trashWatcherEnabled = false
             trashWatcher.stop()
         }
         if persist {
@@ -268,11 +312,17 @@ public final class AppViewModel {
         }
     }
 
+    private static func clampedMegabytesToBytes(_ valueMB: Double, fallbackMB: Double) -> UInt64 {
+        let clamped = valueMB.isFinite ? min(max(valueMB, 1), 1_048_576) : fallbackMB
+        return UInt64(clamped.rounded(.down)) * 1_048_576
+    }
+
     public var currentEnvironment: ScanEnvironment {
         let excluded = excludedPatternsText
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let clampedOldDays = min(max(oldFileMinDays, 1), 36_500)
 
         switch workspaceMode {
         case .liveUserHome:
@@ -281,9 +331,15 @@ public final class AppViewModel {
                 includeXcodeArchives: includeXcodeArchives
             )
             env.includeXcodeDeviceSupport = includeXcodeDeviceSupport
-            env.largeFileMinSizeBytes = UInt64(max(1, largeFileMinMB)) * 1_048_576
-            env.oldFileMinAgeDays = max(1, oldFileMinDays)
-            env.duplicateMinSizeBytes = UInt64(max(1, duplicateMinMB)) * 1_048_576
+            env.largeFileMinSizeBytes = Self.clampedMegabytesToBytes(
+                largeFileMinMB,
+                fallbackMB: AppPreferences.defaults.largeFileMinMB
+            )
+            env.oldFileMinAgeDays = clampedOldDays
+            env.duplicateMinSizeBytes = Self.clampedMegabytesToBytes(
+                duplicateMinMB,
+                fallbackMB: AppPreferences.defaults.duplicateMinMB
+            )
             env.excludedPathPatterns = excluded
             env.readOnlyExternalRoots = mountedExternalVolumes
                 .filter { !$0.canSafelyMoveToTrash }
@@ -299,8 +355,8 @@ public final class AppViewModel {
                 includeXcodeDerivedData: includeXcodeDerivedData,
                 includeXcodeArchives: includeXcodeArchives,
                 includeXcodeDeviceSupport: includeXcodeDeviceSupport,
-                largeFileMinSizeBytes: UInt64(max(1, largeFileMinMB)) * 1_048_576,
-                oldFileMinAgeDays: max(1, oldFileMinDays),
+                largeFileMinSizeBytes: 1_048_576,
+                oldFileMinAgeDays: clampedOldDays,
                 duplicateMinSizeBytes: 1024
             )
             env.excludedPathPatterns = excluded
@@ -381,6 +437,9 @@ public final class AppViewModel {
 
     private func runCoordinatedScan(fullAllModules: Bool) {
         scanTask?.cancel()
+        scanGeneration &+= 1
+        let generation = scanGeneration
+
         isScanning = true
         errorBanner = nil
         activeScanModuleLabel = fullAllModules ? "Full Sweep" : "Smart Care"
@@ -399,22 +458,25 @@ public final class AppViewModel {
                 if fullAllModules {
                     result = try await coordinator.runFullScan { update in
                         Task { @MainActor [weak self] in
-                            self?.scanProgress = update
-                            self?.activeScanModuleLabel = update.moduleName
+                            guard let self, self.scanGeneration == generation else { return }
+                            self.scanProgress = update
+                            self.activeScanModuleLabel = update.moduleName
                         }
                     }
                 } else {
                     result = try await coordinator.runSmartScan(existing: existing) { update in
                         Task { @MainActor [weak self] in
-                            self?.scanProgress = update
-                            self?.activeScanModuleLabel = update.moduleName
+                            guard let self, self.scanGeneration == generation else { return }
+                            self.scanProgress = update
+                            self.activeScanModuleLabel = update.moduleName
                         }
                     }
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.scanGeneration == generation else { return }
                 self.snapshot = result
+                self.scannedSections.formUnion(fullAllModules ? Self.fullScanSections : Self.smartScanSections)
                 self.selectedItemIDs = []
-                if self.selectedAppID == nil {
+                if self.selectedAppID == nil || !result.appUninstaller.apps.contains(where: { $0.id == self.selectedAppID }) {
                     self.selectedAppID = result.appUninstaller.apps.first?.id
                 }
                 let formatted = ByteCountFormatter.string(
@@ -423,10 +485,13 @@ public final class AppViewModel {
                 )
                 self.statusBanner = "\(fullAllModules ? "Full" : "Smart Care") scan finished — \(formatted) reclaimable found (\(result.securityAudit.suspiciousCount) security review item(s))."
             } catch is CancellationError {
+                guard self.scanGeneration == generation else { return }
                 self.statusBanner = "Scan cancelled."
             } catch {
+                guard self.scanGeneration == generation else { return }
                 self.errorBanner = "Scan error: \(error.localizedDescription)"
             }
+            guard self.scanGeneration == generation else { return }
             self.isScanning = false
             self.scanProgress = nil
             self.activeScanModuleLabel = ""
@@ -437,23 +502,19 @@ public final class AppViewModel {
     /// Scans only the currently visible module so users never wait for unrelated heavy scans.
     public func scanModule(_ section: SidebarSection) {
         scanTask?.cancel()
+        scanGeneration &+= 1
+        let generation = scanGeneration
+
         isScanning = true
         errorBanner = nil
+        scanProgress = nil
 
-        let isStorageSection: Bool
-        switch section {
-        case .spaceLens, .duplicates, .similarPhotos, .largeOldFiles:
-            isStorageSection = true
-        default:
-            isStorageSection = false
-        }
-
+        let isStorageSection = Self.externalStorageSections.contains(section)
         let targetExternalVolume = isStorageSection ? activeExternalVolume : nil
         activeScanModuleLabel = targetExternalVolume.map { "\(section.rawValue) (\($0.name))" } ?? section.rawValue
 
         let env = isStorageSection ? storageScanEnvironment() : currentEnvironment
         let engine = makeSafetyEngine(for: env)
-        var current = snapshot ?? .empty
 
         scanTask = Task { [weak self] in
             guard let self else { return }
@@ -461,59 +522,134 @@ public final class AppViewModel {
                 let coordinator = ScanCoordinator(environment: env, safetyEngine: engine)
                 switch section {
                 case .dashboard:
-                    current = try await coordinator.runSmartScan(existing: current) { update in
+                    let smart = try await coordinator.runSmartScan(existing: self.snapshot ?? .empty) { update in
                         Task { @MainActor [weak self] in
-                            self?.scanProgress = update
-                            self?.activeScanModuleLabel = update.moduleName
+                            guard let self, self.scanGeneration == generation else { return }
+                            self.scanProgress = update
+                            self.activeScanModuleLabel = update.moduleName
                         }
                     }
+                    guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                    var merged = self.snapshot ?? .empty
+                    merged.systemJunk = smart.systemJunk
+                    merged.developerCaches = smart.developerCaches
+                    merged.appSafeCaches = smart.appSafeCaches
+                    merged.heavyStorage = smart.heavyStorage
+                    merged.orphanedLeftovers = smart.orphanedLeftovers
+                    merged.loginItems = smart.loginItems
+                    merged.securityAudit = smart.securityAudit
+                    merged.scannedAt = Date()
+                    self.snapshot = merged
+                    self.scannedSections.formUnion(Self.smartScanSections)
                 case .systemJunk:
-                    current.systemJunk = try await coordinator.scanSystemJunk()
+                    let res = try await coordinator.scanSystemJunk()
+                    guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                    var merged = self.snapshot ?? .empty
+                    merged.systemJunk = res
+                    merged.scannedAt = Date()
+                    self.snapshot = merged
+                    self.scannedSections.insert(.systemJunk)
                 case .devAndAppCaches:
                     async let dev = coordinator.scanDeveloperCaches()
                     async let app = coordinator.scanAppSafeCaches()
-                    current.developerCaches = try await dev
-                    current.appSafeCaches = try await app
+                    let (devRes, appRes) = try await (dev, app)
+                    guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                    var merged = self.snapshot ?? .empty
+                    merged.developerCaches = devRes
+                    merged.appSafeCaches = appRes
+                    merged.scannedAt = Date()
+                    self.snapshot = merged
+                    self.scannedSections.insert(.devAndAppCaches)
                 case .heavyStorage:
-                    current.heavyStorage = try await coordinator.scanHeavyStorage()
+                    let res = try await coordinator.scanHeavyStorage()
+                    guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                    var merged = self.snapshot ?? .empty
+                    merged.heavyStorage = res
+                    merged.scannedAt = Date()
+                    self.snapshot = merged
+                    self.scannedSections.insert(.heavyStorage)
                 case .orphanedLeftovers:
-                    current.orphanedLeftovers = try await coordinator.scanOrphanedLeftovers()
+                    let res = try await coordinator.scanOrphanedLeftovers()
+                    guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                    var merged = self.snapshot ?? .empty
+                    merged.orphanedLeftovers = res
+                    merged.scannedAt = Date()
+                    self.snapshot = merged
+                    self.scannedSections.insert(.orphanedLeftovers)
                 case .appUninstaller:
-                    current.appUninstaller = try await coordinator.scanApplications()
-                    if self.selectedAppID == nil {
-                        self.selectedAppID = current.appUninstaller.apps.first?.id
+                    let res = try await coordinator.scanApplications()
+                    guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                    var merged = self.snapshot ?? .empty
+                    merged.appUninstaller = res
+                    merged.scannedAt = Date()
+                    self.snapshot = merged
+                    self.scannedSections.insert(.appUninstaller)
+                    if self.selectedAppID == nil || !res.apps.contains(where: { $0.id == self.selectedAppID }) {
+                        self.selectedAppID = res.apps.first?.id
                     }
                 case .spaceLens:
-                    current.spaceLens = try await coordinator.scanSpaceLens()
+                    let res = try await coordinator.scanSpaceLens()
+                    guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                    var merged = self.snapshot ?? .empty
+                    merged.spaceLens = res
+                    merged.scannedAt = Date()
+                    self.snapshot = merged
+                    self.scannedSections.insert(.spaceLens)
                 case .duplicates:
-                    current.duplicates = try await coordinator.scanDuplicates()
+                    let res = try await coordinator.scanDuplicates()
+                    guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                    var merged = self.snapshot ?? .empty
+                    merged.duplicates = res
+                    merged.scannedAt = Date()
+                    self.snapshot = merged
+                    self.scannedSections.insert(.duplicates)
                 case .similarPhotos:
-                    current.similarPhotos = try await coordinator.scanSimilarPhotos()
+                    let res = try await coordinator.scanSimilarPhotos()
+                    guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                    var merged = self.snapshot ?? .empty
+                    merged.similarPhotos = res
+                    merged.scannedAt = Date()
+                    self.snapshot = merged
+                    self.scannedSections.insert(.similarPhotos)
                 case .largeOldFiles:
-                    current.largeOldFiles = try await coordinator.scanLargeOldFiles()
+                    let res = try await coordinator.scanLargeOldFiles()
+                    guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                    var merged = self.snapshot ?? .empty
+                    merged.largeOldFiles = res
+                    merged.scannedAt = Date()
+                    self.snapshot = merged
+                    self.scannedSections.insert(.largeOldFiles)
                 case .securityAudit:
                     async let login = coordinator.scanLoginItems()
                     async let sec = coordinator.scanSecurityAudit()
-                    current.loginItems = try await login
-                    current.securityAudit = try await sec
+                    let (loginRes, secRes) = try await (login, sec)
+                    guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                    var merged = self.snapshot ?? .empty
+                    merged.loginItems = loginRes
+                    merged.securityAudit = secRes
+                    merged.scannedAt = Date()
+                    self.snapshot = merged
+                    self.scannedSections.insert(.securityAudit)
                 case .passwordVault:
                     await self.vaultViewModel.refreshVaultStatus()
                 case .maintenance, .activityLog:
                     await self.refreshAuditLog()
                 }
-                guard !Task.isCancelled else { return }
-                current.scannedAt = Date()
-                self.snapshot = current
+                guard !Task.isCancelled, self.scanGeneration == generation else { return }
+                self.selectedItemIDs.formIntersection(Set(self.allSelectableItems.map(\.id)))
                 if let targetExternalVolume {
                     self.statusBanner = "\(section.rawValue) scan complete on \(targetExternalVolume.name)."
                 } else {
                     self.statusBanner = "\(section.rawValue) scan complete."
                 }
             } catch is CancellationError {
+                guard self.scanGeneration == generation else { return }
                 self.statusBanner = "\(section.rawValue) scan cancelled."
             } catch {
+                guard self.scanGeneration == generation else { return }
                 self.errorBanner = "\(section.rawValue) scan failed: \(error.localizedDescription)"
             }
+            guard self.scanGeneration == generation else { return }
             self.isScanning = false
             self.scanProgress = nil
             self.activeScanModuleLabel = ""
@@ -521,7 +657,9 @@ public final class AppViewModel {
     }
 
     public func cancelScan() {
+        scanGeneration &+= 1
         scanTask?.cancel()
+        scanTask = nil
         isScanning = false
         scanProgress = nil
         activeScanModuleLabel = ""
@@ -553,9 +691,19 @@ public final class AppViewModel {
             app.terminate()
         }
         statusBanner = "Sent graceful Quit signal to '\(bundleIdentifier)'. Re-scanning in 1.5s..."
-        Task {
+        let targetMode = workspaceMode
+        let targetSection = selectedSection
+        let generation = scanGeneration
+        Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(1500))
-            self.scanModule(self.selectedSection)
+            guard let self,
+                  !self.isScanning,
+                  !self.isExecuting,
+                  self.workspaceMode == targetMode,
+                  self.selectedSection == targetSection,
+                  self.scanGeneration == generation
+            else { return }
+            self.scanModule(targetSection)
         }
     }
 
@@ -602,6 +750,33 @@ public final class AppViewModel {
         selectedItemIDs.contains(item.id)
     }
 
+    private func keepOneViolationMessage(for candidateItems: [ScanItem]) -> String? {
+        let dupGroups = snapshot?.duplicates.groups ?? []
+        let photoGroups = snapshot?.similarPhotos.groups ?? []
+        guard !dupGroups.isEmpty || !photoGroups.isEmpty else { return nil }
+
+        let candidateIDs = Set(candidateItems.map(\.id))
+        let candidatePaths = Set(candidateItems.map(\.path))
+
+        if !dupGroups.isEmpty {
+            if !DuplicateFileFinder.groupsViolatingKeepOneInvariant(selectedIDs: candidateIDs, groups: dupGroups).isEmpty
+                || !DuplicateFileFinder.groupsViolatingKeepOneByPath(selectedPaths: candidatePaths, groups: dupGroups).isEmpty
+            {
+                return "Keep-One Guardrail: at least one copy in each duplicate group must remain unselected."
+            }
+        }
+
+        if !photoGroups.isEmpty {
+            if !SimilarPhotoFinder.groupsViolatingKeepOneInvariant(selectedIDs: candidateIDs, groups: photoGroups).isEmpty
+                || !SimilarPhotoFinder.groupsViolatingKeepOneByPath(selectedPaths: candidatePaths, groups: photoGroups).isEmpty
+            {
+                return "Keep-One Guardrail: at least one photo in each similar-photo cluster must remain unselected."
+            }
+        }
+
+        return nil
+    }
+
     public func toggleSelection(for item: ScanItem) {
         guard item.isSelectableForTrash else { return }
         if selectedItemIDs.contains(item.id) {
@@ -609,22 +784,10 @@ public final class AppViewModel {
             return
         }
 
-        if item.category == .duplicateFile, let groups = snapshot?.duplicates.groups {
-            var candidate = selectedItemIDs
-            candidate.insert(item.id)
-            if !DuplicateFileFinder.groupsViolatingKeepOneInvariant(selectedIDs: candidate, groups: groups).isEmpty {
-                errorBanner = "Keep-One Guardrail: at least one copy in each duplicate group must remain unselected."
-                return
-            }
-        }
-
-        if item.category == .similarPhoto, let groups = snapshot?.similarPhotos.groups {
-            var candidate = selectedItemIDs
-            candidate.insert(item.id)
-            if !SimilarPhotoFinder.groupsViolatingKeepOneInvariant(selectedIDs: candidate, groups: groups).isEmpty {
-                errorBanner = "Keep-One Guardrail: at least one photo in each similar-photo cluster must remain unselected."
-                return
-            }
+        let candidateItems = selectedItems + [item]
+        if let violation = keepOneViolationMessage(for: candidateItems) {
+            errorBanner = violation
+            return
         }
 
         selectedItemIDs.insert(item.id)
@@ -632,33 +795,76 @@ public final class AppViewModel {
 
     public func selectSafeJunkOnly() {
         guard let snapshot else { return }
+        var runningItems = selectedItems
         for item in snapshot.systemJunk.items where item.isSelectableForTrash && item.riskBadge == .safe {
-            selectedItemIDs.insert(item.id)
+            if selectedItemIDs.contains(item.id) { continue }
+            if keepOneViolationMessage(for: runningItems + [item]) == nil {
+                selectedItemIDs.insert(item.id)
+                runningItems.append(item)
+            }
         }
     }
 
     public func selectSafeDevAndAppCaches() {
         guard let snapshot else { return }
+        var runningItems = selectedItems
         for item in (snapshot.developerCaches.items + snapshot.appSafeCaches.items)
             where item.isSelectableForTrash && item.riskBadge == .safe {
-            selectedItemIDs.insert(item.id)
+            if selectedItemIDs.contains(item.id) { continue }
+            if keepOneViolationMessage(for: runningItems + [item]) == nil {
+                selectedItemIDs.insert(item.id)
+                runningItems.append(item)
+            }
         }
     }
 
     public func selectDuplicateCopiesKeepingOldest() {
         guard let groups = snapshot?.duplicates.groups else { return }
+        let itemsByPathKey = Dictionary(grouping: allSelectableItems) {
+            PathCanonicalizer.canonicalCompareKey($0.path)
+        }
+        for group in groups {
+            guard let keeper = group.items.first else { continue }
+            selectedItemIDs.remove(keeper.id)
+            let keeperKey = PathCanonicalizer.canonicalCompareKey(keeper.path)
+            for samePathItem in itemsByPathKey[keeperKey] ?? [] {
+                selectedItemIDs.remove(samePathItem.id)
+            }
+        }
+        var runningItems = selectedItems
         for group in groups {
             for extra in group.items.dropFirst() where extra.isSelectableForTrash {
-                selectedItemIDs.insert(extra.id)
+                if selectedItemIDs.contains(extra.id) { continue }
+                if keepOneViolationMessage(for: runningItems + [extra]) == nil {
+                    selectedItemIDs.insert(extra.id)
+                    runningItems.append(extra)
+                }
             }
         }
     }
 
     public func selectSimilarPhotosKeepingBest() {
         guard let groups = snapshot?.similarPhotos.groups else { return }
+        let itemsByPathKey = Dictionary(grouping: allSelectableItems) {
+            PathCanonicalizer.canonicalCompareKey($0.path)
+        }
         for group in groups {
-            for photo in group.photos where !photo.isSuggestedBest && photo.scanItem.isSelectableForTrash {
-                selectedItemIDs.insert(photo.id)
+            guard let keeper = group.photos.first(where: \.isSuggestedBest) ?? group.photos.first else { continue }
+            selectedItemIDs.remove(keeper.id)
+            let keeperKey = PathCanonicalizer.canonicalCompareKey(keeper.scanItem.path)
+            for samePathItem in itemsByPathKey[keeperKey] ?? [] {
+                selectedItemIDs.remove(samePathItem.id)
+            }
+        }
+        var runningItems = selectedItems
+        for group in groups {
+            guard let keeper = group.photos.first(where: \.isSuggestedBest) ?? group.photos.first else { continue }
+            for photo in group.photos where photo.id != keeper.id && photo.scanItem.isSelectableForTrash {
+                if selectedItemIDs.contains(photo.id) { continue }
+                if keepOneViolationMessage(for: runningItems + [photo.scanItem]) == nil {
+                    selectedItemIDs.insert(photo.id)
+                    runningItems.append(photo.scanItem)
+                }
             }
         }
     }
@@ -670,66 +876,105 @@ public final class AppViewModel {
     // MARK: - Dry-Run Preview & Trash Execution (with Instant In-Place Patching)
 
     public func runDryRunPreview(for items: [ScanItem]? = nil) {
-        let targets = items ?? selectedItems
+        guard !isExecuting else { return }
+        let rawTargets = items ?? selectedItems
+        var seenPathKeys: Set<String> = []
+        var targets: [ScanItem] = []
+        targets.reserveCapacity(rawTargets.count)
+        for item in rawTargets {
+            let key = PathCanonicalizer.canonicalCompareKey(item.path)
+            if seenPathKeys.insert(key).inserted {
+                targets.append(item)
+            }
+        }
         guard !targets.isEmpty else {
             statusBanner = "Select at least one non-protected item first."
             return
         }
 
-        let targetIDs = Set(targets.map(\.id))
-        if let dupGroups = snapshot?.duplicates.groups,
-           !DuplicateFileFinder.groupsViolatingKeepOneInvariant(selectedIDs: targetIDs, groups: dupGroups).isEmpty {
-            errorBanner = "Blocked: cannot trash every copy in a duplicate group."
-            return
-        }
-        if let photoGroups = snapshot?.similarPhotos.groups,
-           !SimilarPhotoFinder.groupsViolatingKeepOneInvariant(selectedIDs: targetIDs, groups: photoGroups).isEmpty {
-            errorBanner = "Blocked: cannot trash every photo in a similar-photo cluster."
+        if let violation = keepOneViolationMessage(for: targets) {
+            errorBanner = violation
             return
         }
 
         isExecuting = true
         errorBanner = nil
         lastExecutionReport = nil
+        let previewMode = workspaceMode
+        let previewVolumeID = selectedExternalVolumeID
         let engine = makeSafetyEngine()
 
         Task {
+            defer { self.isExecuting = false }
             let report = await engine.execute(items: targets, mode: .dryRun)
+            guard self.workspaceMode == previewMode,
+                  self.selectedExternalVolumeID == previewVolumeID
+            else {
+                return
+            }
             self.activePreviewItems = targets
+            self.activePreviewContext = (workspaceMode: previewMode, selectedExternalVolumeID: previewVolumeID)
             self.activePreviewReport = report
             self.showPreviewSheet = true
-            self.isExecuting = false
             await self.refreshAuditLog()
         }
     }
 
     public func confirmMoveToTrashFromPreview() {
-        guard !activePreviewItems.isEmpty else { return }
+        guard !isExecuting, lastExecutionReport == nil, !activePreviewItems.isEmpty else { return }
+
+        guard let ctx = activePreviewContext,
+              ctx.workspaceMode == workspaceMode,
+              ctx.selectedExternalVolumeID == selectedExternalVolumeID
+        else {
+            errorBanner = "Workspace or target drive changed since Dry-Run Preview — please run a fresh Dry-Run Preview."
+            activePreviewItems = []
+            activePreviewContext = nil
+            showPreviewSheet = false
+            return
+        }
+
+        if let violation = keepOneViolationMessage(for: activePreviewItems) {
+            errorBanner = violation
+            return
+        }
+
         isExecuting = true
         errorBanner = nil
 
         let itemsToMove = activePreviewItems
+        activePreviewItems = []
+        activePreviewContext = nil
         let engine = makeSafetyEngine()
 
         Task {
+            defer { self.isExecuting = false }
             let report = await engine.execute(items: itemsToMove, mode: .trash)
             self.lastExecutionReport = report
-            self.isExecuting = false
 
-            // Remove only moved items from selection so failed items stay inspectable.
+            // Remove only moved items from selection (both UUID and canonical path matches) so failed items stay inspectable.
             let movedIDs = Set(
                 report.results
                     .filter { $0.status == .movedToTrash }
                     .map(\.item.id)
             )
-            self.selectedItemIDs.subtract(movedIDs)
-
-            // Patch in-memory snapshot immediately (zero sluggish full-disk rescan!).
             let movedPaths = Set(
                 report.results
                     .filter { $0.status == .movedToTrash }
                     .map(\.item.path)
             )
+            let movedPathKeys = Set(movedPaths.map { PathCanonicalizer.canonicalCompareKey($0) })
+            self.selectedItemIDs.subtract(movedIDs)
+            if !movedPathKeys.isEmpty {
+                let matchingIDs = Set(
+                    self.allSelectableItems
+                        .filter { movedPathKeys.contains(PathCanonicalizer.canonicalCompareKey($0.path)) }
+                        .map(\.id)
+                )
+                self.selectedItemIDs.subtract(matchingIDs)
+            }
+
+            // Patch in-memory snapshot immediately (zero sluggish full-disk rescan!).
             if !movedPaths.isEmpty {
                 self.snapshot = self.snapshot?.removingTrashedPaths(movedPaths)
             }
@@ -755,6 +1000,7 @@ public final class AppViewModel {
             statusBanner = "Copied admin command to clipboard — paste in Terminal to run explicitly."
             return
         }
+        guard runningMaintenanceTaskID == nil else { return }
         runningMaintenanceTaskID = task.id
         Task {
             let res = await MaintenanceService.runUserTask(task)
@@ -789,11 +1035,13 @@ public final class AppViewModel {
     }
 
     public func restoreRecord(_ record: AuditRecord) {
+        guard !isExecuting else { return }
         isExecuting = true
         errorBanner = nil
         let undoService = makeUndoService()
 
         Task {
+            defer { self.isExecuting = false }
             do {
                 let restored = try await undoService.restore(recordID: record.id)
                 self.statusBanner = "Restored \(URL(fileURLWithPath: restored.originalPath).lastPathComponent) after SHA-256 verification."
@@ -802,16 +1050,17 @@ public final class AppViewModel {
             } catch {
                 self.errorBanner = "Undo failed: \(error)"
             }
-            self.isExecuting = false
         }
     }
 
     public func restoreSession(_ sessionID: UUID) {
+        guard !isExecuting else { return }
         isExecuting = true
         errorBanner = nil
         let undoService = makeUndoService()
 
         Task {
+            defer { self.isExecuting = false }
             do {
                 let report = try await undoService.restoreSession(sessionID: sessionID)
                 if report.failures.isEmpty {
@@ -824,15 +1073,28 @@ public final class AppViewModel {
             } catch {
                 self.errorBanner = "Session Undo failed: \(error)"
             }
-            self.isExecuting = false
         }
     }
 
     // MARK: - Safe Temp-Dir Demo Sandbox (Off-Main-Thread Creation + Automatic Cleanup)
 
     public func switchToSandboxDemo() {
+        guard !isExecuting else { return }
+        cancelScan()
+        showPreviewSheet = false
+        activePreviewItems = []
+        activePreviewReport = nil
+        activePreviewContext = nil
+        lastExecutionReport = nil
+        selectedAppID = nil
+        scannedSections = []
+        selectedItemIDs = []
+        snapshot = nil
         cleanupActiveSandboxDirectory()
         selectedExternalVolumeID = nil
+
+        scanGeneration &+= 1
+        let generation = scanGeneration
         isScanning = true
         activeScanModuleLabel = "Preparing Demo Sandbox"
         errorBanner = nil
@@ -843,20 +1105,28 @@ public final class AppViewModel {
                     try Self.buildSandboxDemoFixtureOnDisk()
                 }.value
 
+                guard self.scanGeneration == generation else {
+                    try? FileManager.default.removeItem(at: demoRoot)
+                    return
+                }
+
                 self.activeSandboxRootURL = demoRoot
-                self.largeFileMinMB = 1
                 self.sandboxProcessInspector = StaticProcessInspector(apps: [
                     RunningAppInfo(bundleIdentifier: "com.tinyspeck.slackmacgap", bundlePath: "/Applications/Slack.app", localizedName: "Slack")
                 ])
                 self.workspaceMode = .sandboxDemo(rootURL: demoRoot)
                 self.selectedExternalVolumeID = nil
                 self.snapshot = nil
+                self.scannedSections = []
                 self.selectedItemIDs = []
+                self.selectedAppID = nil
                 self.isScanning = false
                 self.statusBanner = "Launched Safe Demo Sandbox (\(demoRoot.lastPathComponent)). Slack is simulated as running — test Quit-to-Unlock, Vision Similar Photos, Space Lens, Heavy Storage, Dry-Run, and Undo safely."
                 self.startFullScan()
             } catch {
+                guard self.scanGeneration == generation else { return }
                 self.isScanning = false
+                self.activeScanModuleLabel = ""
                 self.errorBanner = "Failed creating demo sandbox: \(error.localizedDescription)"
             }
         }
@@ -966,7 +1236,7 @@ public final class AppViewModel {
         let plist: [String: Any] = [
             "CFBundleIdentifier": "com.demo.DemoTool",
             "CFBundleDisplayName": "DemoTool",
-            "CFBundleShortVersionString": "4.2.0",
+            "CFBundleShortVersionString": "4.3.0",
         ]
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             .write(to: appContents.appendingPathComponent("Info.plist"))
@@ -1052,13 +1322,21 @@ public final class AppViewModel {
     }
 
     public func switchToLiveUserHome() {
+        guard !isExecuting else { return }
+        cancelScan()
+        showPreviewSheet = false
+        activePreviewItems = []
+        activePreviewReport = nil
+        activePreviewContext = nil
+        lastExecutionReport = nil
         cleanupActiveSandboxDirectory()
-        self.largeFileMinMB = AppPreferences.load().largeFileMinMB
         self.sandboxProcessInspector = nil
         self.workspaceMode = .liveUserHome
         self.selectedExternalVolumeID = nil
         self.snapshot = nil
+        self.scannedSections = []
         self.selectedItemIDs = []
+        self.selectedAppID = nil
         self.refreshMountedExternalVolumes()
         self.statusBanner = "Switched to Live Home mode and cleaned up temporary Demo Sandbox files."
         Task { await refreshAuditLog() }

@@ -232,7 +232,7 @@ struct WatchtowerImportAndRotationTests {
         // 2. Apple Passwords CSV (with OTPAuth)
         let appleCSV = """
         Title,URL,Username,Password,Notes,OTPAuth
-        iCloud,https://icloud.com,jane@icloud.com,App!eStrong99#,Personal,otpauth://totp/Apple:jane?secret=JBSWY3DPEHPK3PXP
+        iCloud,https://icloud.example,jane@example.com,App!eStrong99#,Personal,otpauth://totp/Apple:jane?secret=JBSWY3DPEHPK3PXP
         """
         let appleReport = try PasswordCSVImporter.parse(csvData: Data(appleCSV.utf8))
         #expect(appleReport.detectedFormat == .applePasswords)

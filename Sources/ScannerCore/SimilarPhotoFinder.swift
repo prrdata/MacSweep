@@ -1,3 +1,5 @@
+import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import SafetyCore
@@ -81,6 +83,8 @@ public struct SimilarPhotoFinder: Sendable {
     public let safetyEngine: SafetyEngine
     public let maxImagesToAnalyze: Int
 
+    public static let maxTraversalDepth: Int = 32
+    public static let maxImageFileBytes: Int = 100 * 1024 * 1024
     public static let supportedExtensions: Set<String> = [
         "jpg", "jpeg", "png", "heic", "heif", "webp", "tiff", "tif",
     ]
@@ -108,14 +112,36 @@ public struct SimilarPhotoFinder: Sendable {
     public func scan() async throws -> SimilarPhotoScanResult {
         var candidates: [(path: String, root: String, size: UInt64, mtime: Date)] = []
         var diagnostics: [ScanDiagnostic] = []
+        var seenPaths: Set<String> = []
+        let normHome = PathCanonicalizer.normalizeExistingRoot(environment.homeDirectory.path)
 
         for rootURL in environment.photoScanRoots {
             try Task.checkCancellation()
-            guard FileManager.default.fileExists(atPath: rootURL.path) else { continue }
-            let normRoot = PathCanonicalizer.normalizeExistingRoot(rootURL.path)
+            let normRoot: String
+            switch ScanEnvironment.verifyDirectoryRootNoSymlink(at: rootURL.path, relativeTo: normHome) {
+            case .directory(let verified):
+                normRoot = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to scan symlinked photo root (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .permissionDenied(let deniedPath, let detail):
+                diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+                continue
+            case .missing, .notADirectory:
+                continue
+            }
+
             try collectImages(
                 currentPath: normRoot,
                 allowedRoot: normRoot,
+                depth: 0,
+                seenPaths: &seenPaths,
                 into: &candidates,
                 diagnostics: &diagnostics
             )
@@ -138,18 +164,19 @@ public struct SimilarPhotoFinder: Sendable {
 
         for cand in candidates {
             try Task.checkCancellation()
-            let url = URL(fileURLWithPath: cand.path)
-            guard let fp = computeFeaturePrint(for: url) else { continue }
-            let dims = readImageDimensions(at: url)
+            let extracted: (featurePrint: VNFeaturePrintObservation, width: Int, height: Int)? = autoreleasepool {
+                analyzeImageSafely(at: cand.path)
+            }
+            guard let extracted else { continue }
             analyzed.append(
                 AnalyzedImage(
                     path: cand.path,
                     allowedRoot: cand.root,
                     sizeBytes: cand.size,
                     modifiedDate: cand.mtime,
-                    width: dims.width,
-                    height: dims.height,
-                    featurePrint: fp
+                    width: extracted.width,
+                    height: extracted.height,
+                    featurePrint: extracted.featurePrint
                 )
             )
         }
@@ -243,7 +270,7 @@ public struct SimilarPhotoFinder: Sendable {
         )
     }
 
-    /// Safety guardrail ensuring at least one photo remains unselected in every similar-photo cluster.
+    /// Safety guardrail ensuring at least one photo remains unselected in every similar-photo cluster (by UUID).
     public static func groupsViolatingKeepOneInvariant(
         selectedIDs: Set<UUID>,
         groups: [SimilarPhotoGroup]
@@ -254,35 +281,69 @@ public struct SimilarPhotoFinder: Sendable {
         }
     }
 
-    private func computeFeaturePrint(for url: URL) -> VNFeaturePrintObservation? {
+    /// Safety guardrail ensuring at least one photo remains unselected in every similar-photo cluster (by canonical path).
+    public static func groupsViolatingKeepOneByPath(
+        selectedPaths: Set<String>,
+        groups: [SimilarPhotoGroup]
+    ) -> [SimilarPhotoGroup] {
+        let selectedKeys = Set(selectedPaths.map { PathCanonicalizer.canonicalCompareKey($0) })
+        return groups.filter { group in
+            let groupKeys = Set(group.photos.map { PathCanonicalizer.canonicalCompareKey($0.scanItem.path) })
+            return !groupKeys.isEmpty && groupKeys.isSubset(of: selectedKeys)
+        }
+    }
+
+    /// Opens the image with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifies regular local file
+    /// `<= 100 MB` via `fstat`, downsamples to max 512px via ImageIO, and computes the Vision feature print
+    /// without decoding full-resolution multi-megapixel bitmaps into RAM.
+    private func analyzeImageSafely(at path: String) -> (featurePrint: VNFeaturePrintObservation, width: Int, height: Int)? {
+        guard let data = SafeFileReader.readRegularFile(at: path, maxBytes: Self.maxImageFileBytes),
+              data.count >= 1_024
+        else {
+            return nil
+        }
+
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return nil
+        }
+
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let width = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let height = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 512,
+            kCGImageSourceShouldCacheImmediately: false,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
+
         let request = VNGenerateImageFeaturePrintRequest()
-        let handler = VNImageRequestHandler(url: url, options: [:])
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         do {
             try handler.perform([request])
-            return request.results?.first as? VNFeaturePrintObservation
+            guard let fp = request.results?.first as? VNFeaturePrintObservation else {
+                return nil
+            }
+            return (fp, width, height)
         } catch {
             return nil
         }
     }
 
-    private func readImageDimensions(at url: URL) -> (width: Int, height: Int) {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        else {
-            return (0, 0)
-        }
-        let w = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
-        let h = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
-        return (w, h)
-    }
-
     private func collectImages(
         currentPath: String,
         allowedRoot: String,
+        depth: Int,
+        seenPaths: inout Set<String>,
         into out: inout [(path: String, root: String, size: UInt64, mtime: Date)],
         diagnostics: inout [ScanDiagnostic]
     ) throws {
         try Task.checkCancellation()
+        guard depth <= Self.maxTraversalDepth else { return }
         guard out.count < maxImagesToAnalyze else { return }
 
         switch FastDirectoryWalker.listDirectory(at: currentPath) {
@@ -300,30 +361,31 @@ public struct SimilarPhotoFinder: Sendable {
                 if out.count >= maxImagesToAnalyze { return }
                 if entry.name.hasPrefix(".") || entry.isDataless || entry.entryType == .symlink { continue }
                 let childPath = currentPath + "/" + entry.name
-                if isExcluded(name: entry.name, fullPath: childPath) { continue }
+                if environment.isPathExcluded(name: entry.name, fullPath: childPath) { continue }
 
                 if entry.entryType == .directory {
-                    if entry.name.hasSuffix(".app") || entry.name.hasSuffix(".photoslibrary") || entry.name.hasSuffix(".musiclibrary") {
+                    if ScanEnvironment.isOpaquePackageDirectory(name: entry.name) {
                         continue
                     }
-                    try collectImages(currentPath: childPath, allowedRoot: allowedRoot, into: &out, diagnostics: &diagnostics)
+                    try collectImages(
+                        currentPath: childPath,
+                        allowedRoot: allowedRoot,
+                        depth: depth + 1,
+                        seenPaths: &seenPaths,
+                        into: &out,
+                        diagnostics: &diagnostics
+                    )
                 } else if entry.entryType == .regularFile {
                     let ext = URL(fileURLWithPath: entry.name).pathExtension.lowercased()
-                    guard Self.supportedExtensions.contains(ext), entry.sizeBytes >= 1_024 else { continue }
+                    guard Self.supportedExtensions.contains(ext),
+                          entry.sizeBytes >= 1_024,
+                          entry.sizeBytes <= UInt64(Self.maxImageFileBytes)
+                    else { continue }
+                    let compareKey = PathCanonicalizer.canonicalCompareKey(childPath)
+                    guard seenPaths.insert(compareKey).inserted else { continue }
                     out.append((path: childPath, root: allowedRoot, size: entry.sizeBytes, mtime: entry.modifiedDate))
                 }
             }
         }
-    }
-
-    private func isExcluded(name: String, fullPath: String) -> Bool {
-        for pattern in environment.excludedPathPatterns {
-            let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if name == trimmed { return true }
-            if trimmed.hasPrefix(".") && name.lowercased().hasSuffix(trimmed.lowercased()) { return true }
-            if fullPath.contains("/" + trimmed + "/") || fullPath.hasSuffix("/" + trimmed) { return true }
-        }
-        return false
     }
 }

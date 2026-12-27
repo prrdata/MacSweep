@@ -30,7 +30,7 @@ struct SimilarPhotosView: View {
             VolumeTargetPickerBar(viewModel: viewModel, section: .similarPhotos)
             Divider()
 
-            if groups.isEmpty && (viewModel.snapshot?.similarPhotos.analyzedImageCount ?? 0) == 0 {
+            if groups.isEmpty && !viewModel.scannedSections.contains(.similarPhotos) {
                 ContentUnavailableView {
                     Label(
                         viewModel.activeExternalVolume.map { "Find Similar Photos on \($0.name)" }
@@ -178,7 +178,7 @@ struct SimilarPhotosView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(viewModel.selectedItemIDs.isEmpty)
+                .disabled(viewModel.selectedItems.isEmpty)
             }
         }
         .padding(.horizontal, 20)

@@ -1,5 +1,20 @@
 import CryptoKit
 import Foundation
+import Security
+
+/// Strict task delegate that blocks ALL HTTP redirects so k-Anonymity prefix requests
+/// can never be redirected to a different host or downgraded to plaintext HTTP.
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
 
 /// Transport abstraction for Have I Been Pwned k-Anonymity range lookups.
 /// Receives ONLY the 5-character uppercase hex SHA-1 prefix (never full hashes or plaintext passwords).
@@ -8,14 +23,21 @@ public protocol RangeLookupTransport: Sendable {
 }
 
 /// Production HTTPS transport for `https://api.pwnedpasswords.com/range/{prefix}`
-/// enforcing strict k-Anonymity prefix validation, `Add-Padding: true`, and ephemeral no-cache sessions.
+/// enforcing strict k-Anonymity prefix validation, TLS 1.2+, redirect blocking, endpoint pinning,
+/// hard 512 KB streaming response bounds, `Add-Padding: true`, and a shared ephemeral no-cache session.
 public struct URLSessionHIBPTransport: RangeLookupTransport, Sendable {
     public static let endpointBaseURL = "https://api.pwnedpasswords.com/range/"
-    public static let userAgent = "MacSweep-Watchtower/4.2"
+    public static let userAgent = "MacSweep-Watchtower/4.3"
+
+    private static let maxResponseBytes = 512 * 1024 // 512 KB hard streaming cap
+    private static let noRedirectDelegate = NoRedirectDelegate()
+
+    /// Shared ephemeral no-cache session preventing per-audit URLSession leaks.
+    public static let sharedSession: URLSession = makeEphemeralSession()
 
     private let session: URLSession
 
-    public init(session: URLSession = URLSessionHIBPTransport.makeEphemeralSession()) {
+    public init(session: URLSession = URLSessionHIBPTransport.sharedSession) {
         self.session = session
     }
 
@@ -28,10 +50,13 @@ public struct URLSessionHIBPTransport: RangeLookupTransport, Sendable {
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
         config.waitsForConnectivity = false
-        return URLSession(configuration: config)
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        return URLSession(configuration: config, delegate: noRedirectDelegate, delegateQueue: nil)
     }
 
     public func fetchRange(prefix: String, addPadding: Bool) async throws -> String {
+        try Task.checkCancellation()
+
         guard HIBPKAnonymityClient.isValidHexPrefix(prefix) else {
             throw VaultError.breachCheckFailed(
                 detail: "Invalid k-Anonymity prefix: must be exactly 5 uppercase hexadecimal characters"
@@ -53,25 +78,14 @@ public struct URLSessionHIBPTransport: RangeLookupTransport, Sendable {
             request.setValue("true", forHTTPHeaderField: "Add-Padding")
         }
 
-        let data: Data
+        let asyncBytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (asyncBytes, response) = try await session.bytes(for: request, delegate: Self.noRedirectDelegate)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let urlErr as URLError {
-            switch urlErr.code {
-            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
-                throw VaultError.breachCheckFailed(
-                    detail: "Offline — cannot reach Have I Been Pwned. Disable Online k-Anonymity to run 100% offline Watchtower checks."
-                )
-            case .timedOut:
-                throw VaultError.breachCheckFailed(
-                    detail: "Timed out waiting for Have I Been Pwned (15s). Check your connection and try again."
-                )
-            default:
-                throw VaultError.breachCheckFailed(
-                    detail: "Network request to HIBP range API failed: \(urlErr.localizedDescription)"
-                )
-            }
+            throw Self.mapURLError(urlErr)
         } catch {
             throw VaultError.breachCheckFailed(
                 detail: "Network request to HIBP range API failed: \(error.localizedDescription)"
@@ -79,20 +93,81 @@ public struct URLSessionHIBPTransport: RangeLookupTransport, Sendable {
         }
 
         guard let httpResponse = response as? HTTPURLResponse else {
+            asyncBytes.task.cancel()
             throw VaultError.breachCheckFailed(detail: "Received non-HTTP response from HIBP range API")
         }
 
+        guard httpResponse.url?.scheme?.lowercased() == "https",
+              httpResponse.url?.host?.lowercased() == "api.pwnedpasswords.com"
+        else {
+            asyncBytes.task.cancel()
+            throw VaultError.breachCheckFailed(detail: "HIBP range response originated from unexpected endpoint")
+        }
+
         guard httpResponse.statusCode == 200 else {
+            asyncBytes.task.cancel()
             throw VaultError.breachCheckFailed(
                 detail: "HIBP range API returned HTTP status \(httpResponse.statusCode)"
             )
         }
 
-        guard let body = String(data: data, encoding: .utf8) else {
+        if httpResponse.expectedContentLength > Int64(Self.maxResponseBytes) {
+            asyncBytes.task.cancel()
+            throw VaultError.breachCheckFailed(
+                detail: "HIBP range response exceeded maximum allowed size (\(Self.maxResponseBytes / 1024) KB)"
+            )
+        }
+
+        var collected = Data()
+        if httpResponse.expectedContentLength > 0 {
+            collected.reserveCapacity(min(Int(httpResponse.expectedContentLength), Self.maxResponseBytes))
+        }
+
+        do {
+            for try await byte in asyncBytes {
+                if collected.count >= Self.maxResponseBytes {
+                    asyncBytes.task.cancel()
+                    throw VaultError.breachCheckFailed(
+                        detail: "HIBP range response exceeded maximum allowed size (\(Self.maxResponseBytes / 1024) KB)"
+                    )
+                }
+                collected.append(byte)
+            }
+        } catch let error as VaultError {
+            throw error
+        } catch is CancellationError {
+            asyncBytes.task.cancel()
+            throw CancellationError()
+        } catch let urlErr as URLError {
+            throw Self.mapURLError(urlErr)
+        } catch {
+            throw VaultError.breachCheckFailed(
+                detail: "Network request to HIBP range API failed: \(error.localizedDescription)"
+            )
+        }
+
+        guard let body = String(data: collected, encoding: .utf8) else {
             throw VaultError.breachCheckFailed(detail: "Unable to decode UTF-8 response from HIBP range API")
         }
 
         return body
+    }
+
+    private static func mapURLError(_ urlErr: URLError) -> VaultError {
+        switch urlErr.code {
+        case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
+            return VaultError.breachCheckFailed(
+                detail: "Offline — cannot reach Have I Been Pwned. Disable Online k-Anonymity to run 100% offline Watchtower checks."
+            )
+        case .timedOut:
+            return VaultError.breachCheckFailed(
+                detail: "Timed out waiting for Have I Been Pwned (15s). Check your connection and try again."
+            )
+        default:
+            return VaultError.breachCheckFailed(
+                detail: "Network request to HIBP range API failed: \(urlErr.localizedDescription)"
+            )
+        }
     }
 }
 
@@ -106,6 +181,8 @@ public struct URLSessionHIBPTransport: RangeLookupTransport, Sendable {
 /// - Never logs or exposes plaintext passwords.
 public struct HIBPKAnonymityClient: Sendable {
     private static let uppercaseHexDigits: [UInt8] = Array("0123456789ABCDEF".utf8)
+    private static let maxResponseBytes = 512 * 1024
+    private static let maxParsedLines = 25_000
 
     private let transport: any RangeLookupTransport
 
@@ -122,10 +199,17 @@ public struct HIBPKAnonymityClient: Sendable {
     }
 
     /// Computes the uppercase hexadecimal SHA-1 digest for HIBP k-Anonymity protocol lookup
+    /// directly over the password's UTF-8 storage (avoiding extra heap `Data` copies)
     /// and splits it into the 5-character `prefix` (sent remotely) and 35-character `suffix` (matched locally).
     public static func sha1PrefixAndSuffix(for password: String) -> (prefix: String, suffix: String) {
         // Strictly for HIBP k-Anonymity range API protocol compatibility — never for credential storage.
-        let digest = Insecure.SHA1.hash(data: Data(password.utf8))
+        var hasher = Insecure.SHA1()
+        var mutablePassword = password
+        mutablePassword.withUTF8 { buffer in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buffer))
+        }
+        let digest = hasher.finalize()
+
         var hexBytes: [UInt8] = []
         hexBytes.reserveCapacity(40)
 
@@ -142,11 +226,21 @@ public struct HIBPKAnonymityClient: Sendable {
     }
 
     /// Parses an HIBP range API response (`SUFFIX:COUNT` per line), filtering out
-    /// zero-count padding rows introduced by `Add-Padding: true`.
+    /// zero-count padding rows introduced by `Add-Padding: true` and bounding parsing
+    /// to 512 KB and 25,000 lines.
     public static func parseRangeResponse(_ body: String) -> [String: Int] {
         var countsBySuffix: [String: Int] = [:]
+        var processedLines = 0
+        var processedBytes = 0
 
-        body.enumerateLines { rawLine, _ in
+        body.enumerateLines { rawLine, stop in
+            processedLines += 1
+            processedBytes += rawLine.utf8.count + 1
+            if processedLines > Self.maxParsedLines || processedBytes > Self.maxResponseBytes {
+                stop = true
+                return
+            }
+
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty, let colonIndex = line.firstIndex(of: ":") else {
                 return
@@ -173,6 +267,7 @@ public struct HIBPKAnonymityClient: Sendable {
     /// Checks a single password against HIBP using strict k-Anonymity (`Add-Padding: true`).
     /// Returns the exact breach exposure count (`0` if not present in known breaches).
     public func checkPassword(_ password: String) async throws -> Int {
+        try Task.checkCancellation()
         guard !password.isEmpty else { return 0 }
 
         let (prefix, suffix) = Self.sha1PrefixAndSuffix(for: password)
@@ -192,6 +287,8 @@ public struct HIBPKAnonymityClient: Sendable {
         var prefixBucketCache: [String: [String: Int]] = [:]
 
         for password in passwords {
+            try Task.checkCancellation()
+
             if results[password] != nil {
                 continue
             }

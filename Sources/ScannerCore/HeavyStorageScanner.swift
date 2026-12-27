@@ -57,7 +57,7 @@ public struct HeavyStorageScanner: Sendable {
         scanIOSBackups(into: &items, diagnostics: &diagnostics, seen: &seen)
 
         try Task.checkCancellation()
-        scanContainerAndVMDiskImages(into: &items, seen: &seen)
+        scanContainerAndVMDiskImages(into: &items, diagnostics: &diagnostics, seen: &seen)
 
         try Task.checkCancellation()
         scanMailDownloads(into: &items, diagnostics: &diagnostics, seen: &seen)
@@ -69,7 +69,7 @@ public struct HeavyStorageScanner: Sendable {
         scanCoreSimulatorDevices(into: &items, diagnostics: &diagnostics, seen: &seen)
 
         try Task.checkCancellation()
-        let snapshots = environment.queryLiveSystemCommands ? queryLocalTimeMachineSnapshots() : []
+        let snapshots = environment.queryLiveSystemCommands ? await queryLocalTimeMachineSnapshots() : []
 
         items.sort { $0.sizeBytes > $1.sizeBytes }
         return HeavyStorageScanResult(items: items, localSnapshots: snapshots, diagnostics: diagnostics)
@@ -82,11 +82,42 @@ public struct HeavyStorageScanner: Sendable {
         diagnostics: inout [ScanDiagnostic],
         seen: inout Set<String>
     ) {
-        let appSupportRoot = PathCanonicalizer.normalizeExistingRoot(
-            environment.userLibraryDirectory.appendingPathComponent("Application Support").path
-        )
-        let backupRoot = appSupportRoot + "/MobileSync/Backup"
-        guard FileManager.default.fileExists(atPath: backupRoot) else { return }
+        let appSupportRoot: String
+        switch environment.safeSubdirectoryPath(relativeToHome: "Library/Application Support") {
+        case .directory(let verified):
+            appSupportRoot = verified
+        case .symlinkBlocked(let blockedPath, let rawTarget):
+            diagnostics.append(
+                ScanDiagnostic(
+                    path: blockedPath,
+                    severity: .warning,
+                    message: "Refused to traverse symlinked Application Support directory (target: '\(rawTarget ?? "unknown")')"
+                )
+            )
+            return
+        case .missing, .notADirectory, .permissionDenied:
+            return
+        }
+
+        let backupRoot: String
+        switch environment.safeSubdirectoryPath(relativeToHome: "Library/Application Support/MobileSync/Backup") {
+        case .directory(let verified):
+            backupRoot = verified
+        case .symlinkBlocked(let blockedPath, let rawTarget):
+            diagnostics.append(
+                ScanDiagnostic(
+                    path: blockedPath,
+                    severity: .warning,
+                    message: "Refused to traverse symlinked MobileSync/Backup directory (target: '\(rawTarget ?? "unknown")')"
+                )
+            )
+            return
+        case .permissionDenied(let deniedPath, let detail):
+            diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+            return
+        case .missing, .notADirectory:
+            return
+        }
 
         guard case .success(let entries) = FastDirectoryWalker.listDirectory(at: backupRoot) else {
             diagnostics.append(ScanDiagnostic(path: backupRoot, severity: .permissionDenied, message: "Cannot read MobileSync/Backup"))
@@ -111,7 +142,7 @@ public struct HeavyStorageScanner: Sendable {
 
     private func readIOSBackupMetadata(at backupPath: String) -> String? {
         let infoPath = backupPath + "/Info.plist"
-        guard let data = FileManager.default.contents(atPath: infoPath),
+        guard let data = SafeFileReader.readRegularFile(at: infoPath),
               let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         else {
             return nil
@@ -129,13 +160,16 @@ public struct HeavyStorageScanner: Sendable {
 
     private func scanContainerAndVMDiskImages(
         into items: inout [ScanItem],
+        diagnostics: inout [ScanDiagnostic],
         seen: inout Set<String>
     ) {
         struct VMTarget {
             let label: String
             let relRoot: String
-            let relPath: String
+            let relParent: String
+            let leafName: String
             let bundleIDs: [String]
+            let isColima: Bool
             let warning: String
         }
 
@@ -143,37 +177,107 @@ public struct HeavyStorageScanner: Sendable {
             VMTarget(
                 label: "Docker Desktop Virtual Disk (Docker.raw)",
                 relRoot: "Library/Containers",
-                relPath: "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+                relParent: "Library/Containers/com.docker.docker/Data/vms/0/data",
+                leafName: "Docker.raw",
                 bundleIDs: ["com.docker.docker"],
+                isColima: false,
                 warning: "Contains all local Docker images, containers, and volumes; prefer `docker system prune` first unless resetting Docker completely"
             ),
             VMTarget(
                 label: "OrbStack Linux/Container Disk Image",
                 relRoot: ".orbstack/data",
-                relPath: ".orbstack/data/data.img",
+                relParent: ".orbstack/data",
+                leafName: "data.img",
                 bundleIDs: ["dev.orbstack.OrbStack"],
+                isColima: false,
                 warning: "Contains OrbStack containers & Linux machines; quit OrbStack and verify backups before removing"
             ),
             VMTarget(
                 label: "Colima VM Disk Data",
                 relRoot: ".colima",
-                relPath: ".colima/_lima",
+                relParent: ".colima",
+                leafName: "_lima",
                 bundleIDs: ["com.docker.docker"],
-                warning: "Colima Lima VM images; stop Colima (`colima stop`) and verify container volumes before removing"
+                isColima: true,
+                warning: "Colima Lima VM images; stop Colima (`colima stop`) and check `limactl list` before removing — verify container volumes first"
             ),
         ]
 
+        let isColimaOrLimaRunning: Bool = safetyEngine.blocklist.processInspector.runningApplications().contains { app in
+            if let execPath = app.executablePath?.lowercased() {
+                if execPath.hasSuffix("/limactl")
+                    || execPath.hasSuffix("/colima")
+                    || execPath.contains("/.colima/")
+                    || execPath.contains("/lima/")
+                {
+                    return true
+                }
+            }
+            if let name = app.localizedName?.lowercased(), name == "colima" || name == "limactl" {
+                return true
+            }
+            return false
+        }
+
         for target in targets {
-            let fullPath = environment.homeDirectory.appendingPathComponent(target.relPath).path
-            guard FileManager.default.fileExists(atPath: fullPath) else { continue }
-            let normPath = PathCanonicalizer.normalizeSystemPrefix(fullPath)
-            guard seen.insert(normPath).inserted else { continue }
-            let normRoot = PathCanonicalizer.normalizeExistingRoot(
-                environment.homeDirectory.appendingPathComponent(target.relRoot).path
-            )
+            let normRoot: String
+            switch environment.safeSubdirectoryPath(relativeToHome: target.relRoot) {
+            case .directory(let verified):
+                normRoot = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to traverse symlinked VM storage root '\(target.relRoot)' (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .missing, .notADirectory, .permissionDenied:
+                continue
+            }
+
+            let normParent: String
+            switch environment.safeSubdirectoryPath(relativeToHome: target.relParent) {
+            case .directory(let verified):
+                normParent = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to traverse symlinked VM storage path '\(target.relParent)' (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .missing, .notADirectory, .permissionDenied:
+                continue
+            }
+
+            let candidatePath = normParent + "/" + target.leafName
+            guard case .success = POSIXInspector.lstatPath(candidatePath) else { continue }
+            guard seen.insert(candidatePath).inserted else { continue }
+
+            if target.isColima && isColimaOrLimaRunning {
+                let size = ContentHasher.measureSizeNoFollow(at: candidatePath)
+                items.append(
+                    ScanItem(
+                        path: candidatePath,
+                        allowedRoot: normRoot,
+                        category: .vmDiskImage,
+                        riskBadge: .protected,
+                        sizeBytes: size,
+                        reason: "[\(target.label)] Blocked: Colima / limactl VM process is currently running — run `colima stop` before removing",
+                        fingerprint: nil,
+                        associatedBundleIDs: target.bundleIDs,
+                        blockReason: .runningApplication(bundleOrPath: "colima / limactl")
+                    )
+                )
+                continue
+            }
 
             let item = safetyEngine.classifyCandidate(
-                path: normPath,
+                path: candidatePath,
                 allowedRoot: normRoot,
                 category: .vmDiskImage,
                 defaultRisk: .review,
@@ -197,12 +301,42 @@ public struct HeavyStorageScanner: Sendable {
         ]
 
         for pair in mailRoots {
-            let targetURL = environment.homeDirectory.appendingPathComponent(pair.targetRel)
-            guard FileManager.default.fileExists(atPath: targetURL.path) else { continue }
-            let normTarget = PathCanonicalizer.normalizeExistingRoot(targetURL.path)
-            let normRoot = PathCanonicalizer.normalizeExistingRoot(
-                environment.homeDirectory.appendingPathComponent(pair.rootRel).path
-            )
+            let normRoot: String
+            switch environment.safeSubdirectoryPath(relativeToHome: pair.rootRel) {
+            case .directory(let verified):
+                normRoot = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to traverse symlinked Mail root '\(pair.rootRel)' (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .missing, .notADirectory, .permissionDenied:
+                continue
+            }
+
+            let normTarget: String
+            switch environment.safeSubdirectoryPath(relativeToHome: pair.targetRel) {
+            case .directory(let verified):
+                normTarget = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to traverse symlinked Mail Downloads directory (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .permissionDenied(let deniedPath, let detail):
+                diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+                continue
+            case .missing, .notADirectory:
+                continue
+            }
 
             switch FastDirectoryWalker.listDirectory(at: normTarget) {
             case .failure(let err):
@@ -240,9 +374,28 @@ public struct HeavyStorageScanner: Sendable {
         diagnostics: inout [ScanDiagnostic],
         seen: inout Set<String>
     ) {
+        let normHome = PathCanonicalizer.normalizeExistingRoot(environment.homeDirectory.path)
+
         for rootURL in environment.installerScanRoots {
-            guard FileManager.default.fileExists(atPath: rootURL.path) else { continue }
-            let normRoot = PathCanonicalizer.normalizeExistingRoot(rootURL.path)
+            let normRoot: String
+            switch ScanEnvironment.verifyDirectoryRootNoSymlink(at: rootURL.path, relativeTo: normHome) {
+            case .directory(let verified):
+                normRoot = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to scan symlinked installer root (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .permissionDenied(let deniedPath, let detail):
+                diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+                continue
+            case .missing, .notADirectory:
+                continue
+            }
 
             switch FastDirectoryWalker.listDirectory(at: normRoot) {
             case .failure(let err):
@@ -264,12 +417,19 @@ public struct HeavyStorageScanner: Sendable {
                     let fullPath = normRoot + "/" + entry.name
                     guard seen.insert(fullPath).inserted else { continue }
 
+                    let reason: String
+                    if ext == "dmg" || ext == "iso" {
+                        reason = "Old .\(ext) disk image in \(rootURL.lastPathComponent) (unmodified for \(ageDays) days) — verify this is an installer and NOT an encrypted personal disk image or archive before trashing"
+                    } else {
+                        reason = "Old .\(ext) installer archive in \(rootURL.lastPathComponent) (unmodified for \(ageDays) days)"
+                    }
+
                     let item = safetyEngine.classifyCandidate(
                         path: fullPath,
                         allowedRoot: normRoot,
                         category: .forgottenInstaller,
                         defaultRisk: .review,
-                        reason: "Old .\(ext) installer archive in \(rootURL.lastPathComponent) (unmodified for \(ageDays) days)"
+                        reason: reason
                     )
                     items.append(item)
                 }
@@ -278,8 +438,23 @@ public struct HeavyStorageScanner: Sendable {
 
         // Also detect large `Install macOS *.app` installers in application directories.
         for appDir in environment.applicationDirectories {
-            guard FileManager.default.fileExists(atPath: appDir.path) else { continue }
-            let normAppDir = PathCanonicalizer.normalizeExistingRoot(appDir.path)
+            let normAppDir: String
+            switch ScanEnvironment.verifyDirectoryRootNoSymlink(at: appDir.path, relativeTo: normHome) {
+            case .directory(let verified):
+                normAppDir = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to scan symlinked Applications directory (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .missing, .notADirectory, .permissionDenied:
+                continue
+            }
+
             guard case .success(let entries) = FastDirectoryWalker.listDirectory(at: normAppDir) else { continue }
             for entry in entries where entry.entryType == .directory
                 && entry.name.hasPrefix("Install macOS")
@@ -306,11 +481,42 @@ public struct HeavyStorageScanner: Sendable {
         diagnostics: inout [ScanDiagnostic],
         seen: inout Set<String>
     ) {
-        let simRoot = PathCanonicalizer.normalizeExistingRoot(
-            environment.userLibraryDirectory.appendingPathComponent("Developer/CoreSimulator").path
-        )
-        let devicesDir = simRoot + "/Devices"
-        guard FileManager.default.fileExists(atPath: devicesDir) else { return }
+        let simRoot: String
+        switch environment.safeSubdirectoryPath(relativeToHome: "Library/Developer/CoreSimulator") {
+        case .directory(let verified):
+            simRoot = verified
+        case .symlinkBlocked(let blockedPath, let rawTarget):
+            diagnostics.append(
+                ScanDiagnostic(
+                    path: blockedPath,
+                    severity: .warning,
+                    message: "Refused to traverse symlinked CoreSimulator directory (target: '\(rawTarget ?? "unknown")')"
+                )
+            )
+            return
+        case .missing, .notADirectory, .permissionDenied:
+            return
+        }
+
+        let devicesDir: String
+        switch environment.safeSubdirectoryPath(relativeToHome: "Library/Developer/CoreSimulator/Devices") {
+        case .directory(let verified):
+            devicesDir = verified
+        case .symlinkBlocked(let blockedPath, let rawTarget):
+            diagnostics.append(
+                ScanDiagnostic(
+                    path: blockedPath,
+                    severity: .warning,
+                    message: "Refused to traverse symlinked CoreSimulator/Devices directory (target: '\(rawTarget ?? "unknown")')"
+                )
+            )
+            return
+        case .permissionDenied(let deniedPath, let detail):
+            diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+            return
+        case .missing, .notADirectory:
+            return
+        }
 
         guard case .success(let entries) = FastDirectoryWalker.listDirectory(at: devicesDir) else {
             diagnostics.append(ScanDiagnostic(path: devicesDir, severity: .permissionDenied, message: "Cannot inspect CoreSimulator/Devices"))
@@ -337,7 +543,7 @@ public struct HeavyStorageScanner: Sendable {
 
     private func readSimulatorDeviceLabel(at devicePath: String) -> String {
         let plistPath = devicePath + "/device.plist"
-        guard let data = FileManager.default.contents(atPath: plistPath),
+        guard let data = SafeFileReader.readRegularFile(at: plistPath),
               let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         else {
             return "(\(URL(fileURLWithPath: devicePath).lastPathComponent.prefix(8))...)"
@@ -349,26 +555,16 @@ public struct HeavyStorageScanner: Sendable {
 
     // MARK: - Time Machine Local APFS Snapshots (Read-Only)
 
-    private func queryLocalTimeMachineSnapshots() -> [APFSSnapshotInfo] {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tmutil")
-        proc.arguments = ["listlocalsnapshots", "/"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = Pipe()
-
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-        } catch {
-            return []
-        }
-
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        guard let output = String(data: data, encoding: .utf8) else { return [] }
+    private func queryLocalTimeMachineSnapshots() async -> [APFSSnapshotInfo] {
+        let result = await SafeSubprocessRunner.run(
+            executablePath: "/usr/bin/tmutil",
+            arguments: ["listlocalsnapshots", "/"],
+            timeoutSeconds: 10
+        )
+        guard result.succeeded else { return [] }
 
         var snapshots: [APFSSnapshotInfo] = []
-        for line in output.split(separator: "\n") {
+        for line in result.stdout.split(separator: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("com.apple.TimeMachine.") {
                 let parts = trimmed.components(separatedBy: ".")

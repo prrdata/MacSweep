@@ -87,9 +87,10 @@ struct PhotoThumbnailView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(.white.opacity(0.18), lineWidth: 1)
+                .strokeBorder(CalmTheme.border, lineWidth: 1)
         )
         .task(id: path) {
+            self.image = nil
             let maxPx = Int(size * 2)
             if let cached = FileIconCache.shared.cachedThumbnail(forPath: path, maxPixelSize: maxPx) {
                 self.image = cached

@@ -25,6 +25,14 @@ public struct UndoService: Sendable {
 
     /// Restores a previously trashed item identified by its `AuditRecord.id`.
     public func restore(recordID: UUID, sessionID: UUID = UUID()) async throws -> AuditRecord {
+        // 0. Verify tamper-evident audit log hash chain BEFORE trusting any stored path or digest.
+        let chainVerification = try await auditLogger.verifyChainIntegrity()
+        guard chainVerification.isValid else {
+            throw SafetyError.undoRestoreFailed(
+                detail: "Audit log integrity verification failed: \(chainVerification.detail)"
+            )
+        }
+
         guard let sourceRecord = try await auditLogger.record(withID: recordID) else {
             throw SafetyError.undoRecordNotFound(recordID: recordID)
         }
@@ -40,10 +48,21 @@ public struct UndoService: Sendable {
             throw SafetyError.undoAlreadyRestored(recordID: recordID)
         }
 
-        // 1. Verify trashed item still exists.
+        // Require an explicitly authorized allowedRoot and a recorded content digest (fail closed).
+        guard blocklist.isAuthorizedRoot(sourceRecord.allowedRoot) else {
+            throw SafetyError.blocked(.outsideAllowedRoot(path: sourceRecord.allowedRoot))
+        }
+        guard let expectedHash = sourceRecord.sha256, !expectedHash.isEmpty else {
+            throw SafetyError.undoNotRestorable(
+                detail: "Audit record \(recordID.uuidString) is missing content digest; refusing unverified undo"
+            )
+        }
+
+        // 1. Verify trashed item still exists, entry type matches, and regular files are not hardlinked.
+        let trashStat: POSIXStatInfo
         switch POSIXInspector.lstatPath(trashPath) {
-        case .success:
-            break
+        case .success(let info):
+            trashStat = info
         case .failure(let err) where err.isNotFound:
             throw SafetyError.undoTrashItemMissing(trashPath: trashPath)
         case .failure(let err) where err.isPermissionDenied:
@@ -52,17 +71,26 @@ public struct UndoService: Sendable {
             throw SafetyError.undoRestoreFailed(detail: "Cannot stat trashed item: \(err.description)")
         }
 
+        if let expectedType = sourceRecord.entryType, trashStat.entryType != expectedType {
+            throw SafetyError.undoRestoreFailed(
+                detail: "Trashed item type mismatch (expected \(expectedType.rawValue), got \(trashStat.entryType.rawValue))"
+            )
+        }
+        if trashStat.entryType == .regularFile && trashStat.linkCount != 1 {
+            throw SafetyError.undoRestoreFailed(
+                detail: "Refused undo: trashed regular file has unexpected hardlink count (\(trashStat.linkCount))"
+            )
+        }
+
         // 2. Verify content integrity against recorded SHA-256 / manifest digest.
-        if let expectedHash = sourceRecord.sha256 {
-            let actualDigest = try hasher.computeDigest(at: trashPath)
-            if actualDigest.hexDigest != expectedHash
-                || (sourceRecord.hashAlgorithm != nil && actualDigest.algorithm != sourceRecord.hashAlgorithm)
-            {
-                throw SafetyError.undoIntegrityMismatch(
-                    expected: expectedHash,
-                    actual: actualDigest.hexDigest
-                )
-            }
+        let actualDigest = try hasher.computeDigest(at: trashPath)
+        if actualDigest.hexDigest != expectedHash
+            || (sourceRecord.hashAlgorithm != nil && actualDigest.algorithm != sourceRecord.hashAlgorithm)
+        {
+            throw SafetyError.undoIntegrityMismatch(
+                expected: expectedHash,
+                actual: actualDigest.hexDigest
+            )
         }
 
         // 3. Re-verify blocklist and symlink-free restore parent chain, and refuse overwrite if destination exists.
@@ -132,11 +160,21 @@ public struct UndoService: Sendable {
                 && lhs.undoSessionID == rhs.undoSessionID
                 && lhs.restoredRecords == rhs.restoredRecords
                 && lhs.failures.count == rhs.failures.count
+                && zip(lhs.failures, rhs.failures).allSatisfy { l, r in
+                    l.recordID == r.recordID && l.path == r.path && l.error == r.error
+                }
         }
     }
 
     /// Restores every restorable item from a cleanup session in reverse order with full SHA-256 verification.
     public func restoreSession(sessionID sourceSessionID: UUID) async throws -> SessionUndoReport {
+        let chainVerification = try await auditLogger.verifyChainIntegrity()
+        guard chainVerification.isValid else {
+            throw SafetyError.undoRestoreFailed(
+                detail: "Audit log integrity verification failed: \(chainVerification.detail)"
+            )
+        }
+
         let undoSessionID = UUID()
         let restorable = try await auditLogger.restorableRecords()
             .filter { $0.sessionID == sourceSessionID }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Abstraction for moving items to Trash and restoring them during Undo.
@@ -5,6 +6,47 @@ import Foundation
 public protocol TrashMover: Sendable {
     func moveToTrash(at url: URL) throws -> URL
     func restoreFromTrash(trashURL: URL, to originalURL: URL) throws
+}
+
+/// Atomically restores an item from Trash without ever silently overwriting an existing destination,
+/// using macOS `renamex_np(..., RENAME_EXCL)` with a safe cross-volume (`EXDEV`) fallback.
+private func atomicRestoreNoOverwrite(from trashURL: URL, to originalURL: URL) throws {
+    let srcPath = trashURL.path
+    let dstPath = originalURL.path
+
+    let (rc, err): (Int32, Int32) = srcPath.withCString { cSrc in
+        dstPath.withCString { cDst in
+            let r = Darwin.renamex_np(cSrc, cDst, UInt32(RENAME_EXCL))
+            return (r, r == 0 ? 0 : errno)
+        }
+    }
+    if rc == 0 {
+        return
+    }
+    if err == EEXIST {
+        throw SafetyError.undoDestinationAlreadyExists(originalPath: dstPath)
+    }
+    if err == ENOENT {
+        if case .failure(let statErr) = POSIXInspector.lstatPath(srcPath), statErr.isNotFound {
+            throw SafetyError.undoTrashItemMissing(trashPath: srcPath)
+        }
+        throw SafetyError.undoRestoreFailed(detail: "Restore destination parent directory is missing for \(dstPath)")
+    }
+    if err == EACCES || err == EPERM {
+        throw SafetyError.permissionDenied(path: dstPath, detail: POSIXErrno(err).description)
+    }
+    if err == EXDEV || err == ENOTSUP {
+        // Cross-volume (or filesystem lacking RENAME_EXCL): ensure destination does not exist before moving.
+        if case .success = POSIXInspector.lstatPath(dstPath) {
+            throw SafetyError.undoDestinationAlreadyExists(originalPath: dstPath)
+        }
+        guard !FileManager.default.fileExists(atPath: dstPath) else {
+            throw SafetyError.undoDestinationAlreadyExists(originalPath: dstPath)
+        }
+        try FileManager.default.moveItem(at: trashURL, to: originalURL)
+        return
+    }
+    throw SafetyError.undoRestoreFailed(detail: "Atomic restore failed: \(POSIXErrno(err).description)")
 }
 
 /// Production macOS Trash implementation using `FileManager.trashItem(at:resultingItemURL:)`.
@@ -24,7 +66,7 @@ public struct SystemTrashMover: TrashMover, Sendable {
     }
 
     public func restoreFromTrash(trashURL: URL, to originalURL: URL) throws {
-        try FileManager.default.moveItem(at: trashURL, to: originalURL)
+        try atomicRestoreNoOverwrite(from: trashURL, to: originalURL)
     }
 }
 
@@ -57,7 +99,11 @@ public final class SyntheticTrashMover: TrashMover, @unchecked Sendable {
 
         let fm = FileManager.default
         if !fm.fileExists(atPath: trashDirectory.path) {
-            try fm.createDirectory(at: trashDirectory, withIntermediateDirectories: true)
+            try fm.createDirectory(
+                at: trashDirectory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
         }
 
         let uniqueName = "\(UUID().uuidString)__\(url.lastPathComponent)"
@@ -67,6 +113,6 @@ public final class SyntheticTrashMover: TrashMover, @unchecked Sendable {
     }
 
     public func restoreFromTrash(trashURL: URL, to originalURL: URL) throws {
-        try FileManager.default.moveItem(at: trashURL, to: originalURL)
+        try atomicRestoreNoOverwrite(from: trashURL, to: originalURL)
     }
 }

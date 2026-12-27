@@ -80,7 +80,11 @@ public struct AppCacheProfileScanner: Sendable {
         ),
         AppSafeCacheProfile(
             appName: "Firefox",
-            bundleIDs: ["org.mozilla.firefox"],
+            bundleIDs: [
+                "org.mozilla.firefox",
+                "org.mozilla.firefoxdeveloperedition",
+                "org.mozilla.nightly",
+            ],
             relativeAllowedRoot: "Library/Caches",
             relativeContainerPath: "Library/Caches/Firefox/Profiles",
             hasProfileSubdirectories: true,
@@ -165,12 +169,45 @@ public struct AppCacheProfileScanner: Sendable {
         for profile in Self.curatedProfiles {
             try Task.checkCancellation()
 
-            let allowedRootURL = environment.homeDirectory.appendingPathComponent(profile.relativeAllowedRoot)
-            let containerURL = environment.homeDirectory.appendingPathComponent(profile.relativeContainerPath)
-            guard FileManager.default.fileExists(atPath: containerURL.path) else { continue }
+            let normRoot: String
+            switch environment.safeSubdirectoryPath(relativeToHome: profile.relativeAllowedRoot) {
+            case .directory(let verified):
+                normRoot = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to traverse symlinked cache root '\(profile.relativeAllowedRoot)' (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .permissionDenied(let deniedPath, let detail):
+                diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+                continue
+            case .missing, .notADirectory:
+                continue
+            }
 
-            let normRoot = PathCanonicalizer.normalizeExistingRoot(allowedRootURL.path)
-            let normContainer = PathCanonicalizer.normalizeExistingRoot(containerURL.path)
+            let normContainer: String
+            switch environment.safeSubdirectoryPath(relativeToHome: profile.relativeContainerPath) {
+            case .directory(let verified):
+                normContainer = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to traverse symlinked app cache container '\(profile.relativeContainerPath)' (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .permissionDenied(let deniedPath, let detail):
+                diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+                continue
+            case .missing, .notADirectory:
+                continue
+            }
 
             var searchBases: [(label: String, path: String)] = []
             if profile.hasProfileSubdirectories {
@@ -199,15 +236,28 @@ public struct AppCacheProfileScanner: Sendable {
             for base in searchBases {
                 for subCache in profile.safeSubdirectories {
                     let candidatePath = base.path + "/" + subCache
-                    guard FileManager.default.fileExists(atPath: candidatePath) else { continue }
+                    guard case .success = POSIXInspector.lstatPath(candidatePath) else { continue }
                     guard seen.insert(candidatePath).inserted else { continue }
+
+                    let defaultRisk: RiskBadge
+                    let reason: String
+                    if subCache == "PersistentCache" {
+                        defaultRisk = .review
+                        reason = "[\(base.label)] \(subCache) — may contain Spotify offline downloaded music/podcasts (re-downloadable, review before trashing; preserves login)"
+                    } else if subCache == "Service Worker/CacheStorage" {
+                        defaultRisk = .review
+                        reason = "[\(base.label)] \(subCache) — cached Service Worker offline assets (review before trashing; preserves Cookies, Local Storage & login sessions)"
+                    } else {
+                        defaultRisk = .safe
+                        reason = "[\(base.label)] Regenerable \(subCache) (preserves Cookies, Local Storage, IndexedDB & login sessions)"
+                    }
 
                     let item = safetyEngine.classifyCandidate(
                         path: candidatePath,
                         allowedRoot: normRoot,
                         category: .appSafeCache,
-                        defaultRisk: .safe,
-                        reason: "[\(base.label)] Regenerable \(subCache) (preserves Cookies, Local Storage, IndexedDB & login sessions)",
+                        defaultRisk: defaultRisk,
+                        reason: reason,
                         associatedBundleIDs: profile.bundleIDs
                     )
                     if item.sizeBytes > 0 || item.riskBadge == .protected {

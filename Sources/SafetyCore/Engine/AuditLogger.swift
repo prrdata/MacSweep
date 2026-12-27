@@ -2,6 +2,10 @@ import CryptoKit
 import Darwin
 import Foundation
 
+// Direct binding to BSD `flock(2)` because `struct flock` shadows `int flock(int, int)` in Darwin Swift imports.
+@_silgen_name("flock")
+private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
 /// Verification result for the tamper-evident audit log hash chain.
 public struct AuditChainVerification: Sendable, Equatable {
     public let isValid: Bool
@@ -47,63 +51,86 @@ public actor AuditLogger {
     /// Pre-flight writability verification so `SafetyEngine` fails closed before moving files to Trash
     /// if the audit log directory cannot persist Undo metadata (e.g., disk full or read-only directory).
     public func verifyWritable() throws {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: auditDirectory.path) {
-            try fm.createDirectory(at: auditDirectory, withIntermediateDirectories: true)
-        }
+        try ensureAuditDirectory()
         let probeURL = auditDirectory.appendingPathComponent(".write-probe.\(UUID().uuidString)")
-        let fd = probeURL.path.withCString { cPath in
-            Darwin.open(cPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        let (fd, openErr): (Int32, Int32) = probeURL.path.withCString { cPath in
+            let f = Darwin.open(cPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+            return (f, f < 0 ? errno : 0)
         }
         guard fd >= 0 else {
-            throw POSIXErrno(errno)
+            throw POSIXErrno(openErr)
         }
         Darwin.close(fd)
-        try? fm.removeItem(at: probeURL)
+        _ = probeURL.path.withCString { Darwin.unlink($0) }
     }
 
     public func appendBatch(_ newRecords: [AuditRecord]) throws {
         guard !newRecords.isEmpty else { return }
 
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: auditDirectory.path) {
-            try fm.createDirectory(at: auditDirectory, withIntermediateDirectories: true)
+        try ensureAuditDirectory()
+
+        let dirFD: Int32
+        switch POSIXInspector.openDirectory(path: auditDirectory.path) {
+        case .success(let fd):
+            dirFD = fd
+        case .failure(let err):
+            throw err
         }
+        defer { Darwin.close(dirFD) }
+
+        while posixFlock(dirFD, LOCK_EX) != 0 {
+            let err = errno
+            if err == EINTR { continue }
+            throw POSIXErrno(err)
+        }
+        defer { _ = posixFlock(dirFD, LOCK_UN) }
 
         var existingData = Data()
         var previousHash: String? = nil
-        if fm.fileExists(atPath: logFileURL.path) {
-            existingData = try Data(contentsOf: logFileURL)
+        if let raw = try readLogFileDataIfPresent() {
+            existingData = raw
             if let lastByte = existingData.last, lastByte != UInt8(ascii: "\n") {
                 existingData.append(UInt8(ascii: "\n"))
             }
-            if let existingRecords = try? decodeRecords(from: existingData), let last = existingRecords.last {
-                previousHash = last.recordHash
+            let existingRecords = try decodeRecords(from: existingData)
+            if let last = existingRecords.last {
+                guard let lastHash = last.recordHash, !lastHash.isEmpty else {
+                    throw POSIXErrno(EILSEQ)
+                }
+                previousHash = lastHash
             }
         }
 
         for record in newRecords {
-            let chained = stampHashChain(record: record, previousHash: previousHash)
+            let chained = try stampHashChain(record: record, previousHash: previousHash)
             let lineData = try encoder.encode(chained)
             existingData.append(lineData)
             existingData.append(UInt8(ascii: "\n"))
             previousHash = chained.recordHash
         }
 
-        try atomicWriteAndSync(data: existingData, to: logFileURL)
+        try atomicWriteAndSync(data: existingData, to: logFileURL, dirFD: dirFD)
     }
 
     public func loadAllRecords() throws -> [AuditRecord] {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: logFileURL.path) else { return [] }
-
-        let rawData = try Data(contentsOf: logFileURL)
+        guard let rawData = try readLogFileDataIfPresent() else { return [] }
         return try decodeRecords(from: rawData)
     }
 
-    /// Verifies that the persisted audit log hash chain has not been tampered with or truncated.
+    /// Verifies that the persisted audit log hash chain has not been tampered with, corrupted, or truncated.
     public func verifyChainIntegrity() throws -> AuditChainVerification {
-        let records = try loadAllRecords()
+        let records: [AuditRecord]
+        do {
+            records = try loadAllRecords()
+        } catch {
+            return AuditChainVerification(
+                isValid: false,
+                recordCount: 0,
+                brokenAtRecordID: nil,
+                detail: "Audit log is corrupted or unreadable: \(error)"
+            )
+        }
+
         guard !records.isEmpty else {
             return AuditChainVerification(isValid: true, recordCount: 0, detail: "Audit log is empty")
         }
@@ -118,7 +145,17 @@ public actor AuditLogger {
                     detail: "Previous hash mismatch at record \(record.id.uuidString)"
                 )
             }
-            let recomputed = computeRecordHash(record: record, previousHash: expectedPrev)
+            let recomputed: String
+            do {
+                recomputed = try computeRecordHash(record: record, previousHash: expectedPrev)
+            } catch {
+                return AuditChainVerification(
+                    isValid: false,
+                    recordCount: records.count,
+                    brokenAtRecordID: record.id,
+                    detail: "Failed recomputing record digest at \(record.id.uuidString): \(error)"
+                )
+            }
             if record.recordHash != recomputed {
                 return AuditChainVerification(
                     isValid: false,
@@ -137,37 +174,131 @@ public actor AuditLogger {
         )
     }
 
+    private func ensureAuditDirectory() throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: auditDirectory.path) {
+            try fm.createDirectory(
+                at: auditDirectory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+    }
+
+    private func readLogFileDataIfPresent() throws -> Data? {
+        let (fd, openErr): (Int32, Int32) = logFileURL.path.withCString { cPath in
+            let f = Darwin.open(cPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            return (f, f < 0 ? errno : 0)
+        }
+        if fd < 0 {
+            if openErr == ENOENT { return nil }
+            throw POSIXErrno(openErr)
+        }
+        defer { Darwin.close(fd) }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            throw POSIXErrno(errno)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw POSIXErrno(EFTYPE)
+        }
+
+        var data = Data()
+        if st.st_size > 0 && st.st_size < 128 * 1024 * 1024 {
+            data.reserveCapacity(Int(st.st_size))
+        }
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let (n, readErr): (Int, Int32) = buffer.withUnsafeMutableBytes { rawBuf in
+                let r = Darwin.read(fd, rawBuf.baseAddress, rawBuf.count)
+                return (r, r < 0 ? errno : 0)
+            }
+            if n < 0 {
+                if readErr == EINTR { continue }
+                throw POSIXErrno(readErr)
+            }
+            if n == 0 { break }
+            data.append(contentsOf: buffer.prefix(n))
+        }
+        return data
+    }
+
     private func decodeRecords(from rawData: Data) throws -> [AuditRecord] {
-        guard let text = String(data: rawData, encoding: .utf8) else { return [] }
+        guard !rawData.isEmpty else { return [] }
+        guard String(data: rawData, encoding: .utf8) != nil else {
+            throw POSIXErrno(EILSEQ)
+        }
+
         var records: [AuditRecord] = []
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            let lineData = Data(line.utf8)
+        for lineSlice in rawData.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            let lineData = Data(lineSlice)
+            guard String(data: lineData, encoding: .utf8) != nil else {
+                throw POSIXErrno(EILSEQ)
+            }
             let decoded = try decoder.decode(AuditRecord.self, from: lineData)
             records.append(decoded)
         }
         return records
     }
 
-    private func stampHashChain(record: AuditRecord, previousHash: String?) -> AuditRecord {
-        let digest = computeRecordHash(record: record, previousHash: previousHash)
+    private func stampHashChain(record: AuditRecord, previousHash: String?) throws -> AuditRecord {
+        let digest = try computeRecordHash(record: record, previousHash: previousHash)
         return record.withChainHashes(previous: previousHash, current: digest)
     }
 
-    private func computeRecordHash(record: AuditRecord, previousHash: String?) -> String {
-        let payload = [
-            previousHash ?? "GENESIS",
-            record.id.uuidString,
-            record.sessionID.uuidString,
-            String(Int64(record.timestamp.timeIntervalSince1970)),
-            record.mode.rawValue,
-            record.outcome.rawValue,
-            record.originalPath,
-            record.trashPath ?? "",
-            String(record.sizeBytes),
-            record.sha256 ?? "",
-            record.restoredFromRecordID?.uuidString ?? "",
-        ].joined(separator: "|")
-        let hash = SHA256.hash(data: Data(payload.utf8))
+    private struct CanonicalHashPayload: Encodable {
+        let version: Int
+        let previousRecordHash: String
+        let id: UUID
+        let sessionID: UUID
+        let timestamp: Date
+        let mode: ExecutionMode
+        let outcome: ItemExecutionStatus
+        let originalPath: String
+        let trashPath: String?
+        let entryType: FileEntryType?
+        let sizeBytes: UInt64
+        let hashAlgorithm: HashAlgorithm?
+        let sha256: String?
+        let deviceID: UInt64?
+        let inode: UInt64?
+        let category: ScanCategory
+        let riskBadge: RiskBadge
+        let reason: String
+        let allowedRoot: String
+        let errorCode: String?
+        let errorMessage: String?
+        let restoredFromRecordID: UUID?
+    }
+
+    private func computeRecordHash(record: AuditRecord, previousHash: String?) throws -> String {
+        let payload = CanonicalHashPayload(
+            version: 2,
+            previousRecordHash: previousHash ?? "GENESIS",
+            id: record.id,
+            sessionID: record.sessionID,
+            timestamp: record.timestamp,
+            mode: record.mode,
+            outcome: record.outcome,
+            originalPath: record.originalPath,
+            trashPath: record.trashPath,
+            entryType: record.entryType,
+            sizeBytes: record.sizeBytes,
+            hashAlgorithm: record.hashAlgorithm,
+            sha256: record.sha256,
+            deviceID: record.deviceID,
+            inode: record.inode,
+            category: record.category,
+            riskBadge: record.riskBadge,
+            reason: record.reason,
+            allowedRoot: record.allowedRoot,
+            errorCode: record.errorCode,
+            errorMessage: record.errorMessage,
+            restoredFromRecordID: record.restoredFromRecordID
+        )
+        let canonicalJSON = try encoder.encode(payload)
+        let hash = SHA256.hash(data: canonicalJSON)
         return hash.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -184,7 +315,8 @@ public actor AuditLogger {
         )
     }
 
-    /// Returns all Trash move records that have not yet been restored, sorted newest first.
+    /// Returns all Trash move records that have not yet been restored, in strict LIFO order
+    /// (newest appended first, even when multiple moves occur within the same second).
     public func restorableRecords() throws -> [AuditRecord] {
         let all = try loadAllRecords()
         let restoredIDs = Set(
@@ -193,17 +325,18 @@ public actor AuditLogger {
             }
         )
         return all
+            .reversed()
             .filter { $0.outcome == .movedToTrash && $0.trashPath != nil && !restoredIDs.contains($0.id) }
-            .sorted { $0.timestamp > $1.timestamp }
     }
 
-    private func atomicWriteAndSync(data: Data, to destination: URL) throws {
+    private func atomicWriteAndSync(data: Data, to destination: URL, dirFD: Int32) throws {
         let tempURL = auditDirectory.appendingPathComponent(".audit-log.tmp.\(UUID().uuidString)")
-        let fd = tempURL.path.withCString { cPath in
-            Darwin.open(cPath, O_WRONLY | O_CREAT | O_TRUNC, mode_t(0o600))
+        let (fd, openErr): (Int32, Int32) = tempURL.path.withCString { cPath in
+            let f = Darwin.open(cPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+            return (f, f < 0 ? errno : 0)
         }
         guard fd >= 0 else {
-            throw POSIXErrno(errno)
+            throw POSIXErrno(openErr)
         }
 
         var writeError: Error?
@@ -213,33 +346,49 @@ public actor AuditLogger {
             while offset < rawBuf.count {
                 let written = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
                 if written < 0 {
-                    writeError = POSIXErrno(errno)
+                    let err = errno
+                    if err == EINTR { continue }
+                    writeError = POSIXErrno(err)
+                    break
+                }
+                if written == 0 {
+                    writeError = POSIXErrno(EIO)
                     break
                 }
                 offset += written
             }
         }
 
-        if writeError == nil && Darwin.fsync(fd) != 0 {
+        if writeError == nil {
+            if Darwin.fcntl(fd, F_FULLFSYNC) != 0 {
+                if Darwin.fsync(fd) != 0 {
+                    writeError = POSIXErrno(errno)
+                }
+            }
+        }
+
+        if Darwin.close(fd) != 0, writeError == nil {
             writeError = POSIXErrno(errno)
         }
 
-        Darwin.close(fd)
-
         if let writeError {
-            try? FileManager.default.removeItem(at: tempURL)
+            _ = tempURL.path.withCString { Darwin.unlink($0) }
             throw writeError
         }
 
-        let rc = tempURL.path.withCString { src in
+        let (rc, renameErr): (Int32, Int32) = tempURL.path.withCString { src in
             destination.path.withCString { dst in
-                Darwin.rename(src, dst)
+                let r = Darwin.rename(src, dst)
+                return (r, r == 0 ? 0 : errno)
             }
         }
         if rc != 0 {
-            let err = POSIXErrno(errno)
-            try? FileManager.default.removeItem(at: tempURL)
-            throw err
+            _ = tempURL.path.withCString { Darwin.unlink($0) }
+            throw POSIXErrno(renameErr)
+        }
+
+        if Darwin.fcntl(dirFD, F_FULLFSYNC) != 0 {
+            _ = Darwin.fsync(dirFD)
         }
     }
 }

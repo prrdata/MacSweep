@@ -12,6 +12,10 @@ Config/AppIcon.icns
 *.keychain-db
 *.msvault
 *.msrecovery
+*.pem
+*.key
+*.csv
+*.jsonl
 *.p12
 *.mobileprovision
 audit-logs/

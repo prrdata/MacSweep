@@ -232,47 +232,101 @@ public enum PasswordRotationAdvisor {
 
     // MARK: - Host Parsing & Safety Validation
 
-    private static func extractSafeNormalizedHost(from urlString: String) -> String? {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Extracts and validates a safe canonical DNS hostname from `urlString`, shared by
+    /// `PasswordRotationAdvisor` and `VaultItem.normalizedDomain`.
+    ///
+    /// Rejects ASCII control characters (`< 0x20`, `0x7F`), non-ASCII/BiDi scalars, userinfo (`@`),
+    /// non-standard ports (allows only `nil`, `443` on HTTPS/schemeless, or `80` on explicit HTTP),
+    /// percent-encoded hosts, IPv4 / hex IPv4 literals, `.local` / `.localhost` / `.internal`,
+    /// `xn--` Punycode labels, and invalid RFC-1035/1123 DNS labels.
+    internal static func extractSafeNormalizedHost(from urlString: String) -> String? {
+        // Trim ONLY outer ASCII spaces so control characters (\r, \n, \t, \0) are strictly rejected.
+        let trimmed = urlString.trimmingCharacters(in: CharacterSet(charactersIn: " "))
         guard !trimmed.isEmpty else { return nil }
 
-        // Reject whitespace or dangerous non-HTTP(S) schemes like javascript:, file:, data:, mailto:.
-        guard trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+        // Reject ASCII control characters (< 0x20, 0x7F), embedded spaces (0x20), and all non-ASCII / BiDi scalars.
+        guard trimmed.unicodeScalars.allSatisfy({ scalar in
+            let v = scalar.value
+            return v > 0x20 && v < 0x7F
+        }) else {
             return nil
         }
 
+        let explicitScheme: String?
         let candidateString: String
+        let authoritySubstring: Substring
+
         if let schemeRange = trimmed.range(of: "://") {
             let scheme = trimmed[..<schemeRange.lowerBound].lowercased()
             guard scheme == "http" || scheme == "https" else {
                 return nil
             }
+            explicitScheme = scheme
             candidateString = trimmed
+            let afterScheme = trimmed[schemeRange.upperBound...]
+            let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+            authoritySubstring = afterScheme[..<authorityEnd]
         } else {
-            // Reject `javascript:...`, `mailto:...`, etc. while allowing `example.com:8443/path`.
-            if let colonIndex = trimmed.firstIndex(of: ":") {
-                let beforeSlash = trimmed.firstIndex(of: "/").map { colonIndex < $0 } ?? true
-                if beforeSlash {
-                    let afterColon = trimmed[trimmed.index(after: colonIndex)...]
-                    let portPrefix = afterColon.prefix { $0 != "/" && $0 != "?" && $0 != "#" }
-                    if portPrefix.isEmpty || !portPrefix.allSatisfy(\.isNumber) {
-                        return nil
-                    }
+            // Reject protocol-relative URLs (`//host`) and non-HTTP(S) schemes (`javascript:`, `mailto:`, etc.).
+            guard !trimmed.hasPrefix("//") else { return nil }
+            let authorityEnd = trimmed.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? trimmed.endIndex
+            authoritySubstring = trimmed[..<authorityEnd]
+
+            if let colonIndex = authoritySubstring.firstIndex(of: ":") {
+                let afterColon = authoritySubstring[authoritySubstring.index(after: colonIndex)...]
+                if afterColon.isEmpty || !afterColon.allSatisfy({ $0 >= "0" && $0 <= "9" }) {
+                    return nil
                 }
             }
+            explicitScheme = nil
             candidateString = "https://\(trimmed)"
         }
 
-        guard let components = URLComponents(string: candidateString),
-              let rawHost = components.host?.lowercased(),
-              !rawHost.isEmpty else {
+        // Reject userinfo (`@`), backslashes (`\` authority confusion), percent-encoding in authority,
+        // empty authority, or dangling port separator.
+        guard !authoritySubstring.isEmpty,
+              !authoritySubstring.contains("@"),
+              !authoritySubstring.contains("\\"),
+              !authoritySubstring.contains("%"),
+              !authoritySubstring.hasSuffix(":")
+        else {
             return nil
         }
 
-        let strippedHost = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
+        guard let components = URLComponents(string: candidateString),
+              components.user == nil,
+              components.password == nil,
+              components.percentEncodedUser == nil,
+              components.percentEncodedPassword == nil,
+              let rawHost = components.host,
+              !rawHost.isEmpty,
+              let percentEncodedHost = components.percentEncodedHost,
+              percentEncodedHost == rawHost,
+              !percentEncodedHost.contains("%")
+        else {
+            return nil
+        }
 
-        // Require a dot-delimited hostname containing only safe RFC-1035 / Punycode ASCII characters.
-        guard strippedHost.contains("."),
+        // Allow only default ports: `nil`, `443` (HTTPS/schemeless), or `80` strictly on `http`.
+        if let port = components.port {
+            let effectiveScheme = explicitScheme ?? "https"
+            let portAllowed = (port == 443 && effectiveScheme == "https")
+                || (port == 80 && effectiveScheme == "http")
+            guard portAllowed else { return nil }
+        }
+
+        let lowerHost = rawHost.lowercased()
+        let strippedHost: String
+        if lowerHost.hasPrefix("www.") {
+            let remainder = String(lowerHost.dropFirst(4))
+            strippedHost = remainder.contains(".") ? remainder : lowerHost
+        } else {
+            strippedHost = lowerHost
+        }
+
+        // Enforce RFC-1035 / RFC-1123 host length (<= 253) and strict ASCII hostname charset.
+        guard strippedHost.utf8.count <= 253,
+              strippedHost.contains("."),
               !strippedHost.hasPrefix("."),
               !strippedHost.hasSuffix("."),
               !strippedHost.contains(".."),
@@ -281,7 +335,45 @@ public enum PasswordRotationAdvisor {
                       || (byte >= 0x30 && byte <= 0x39) // 0-9
                       || byte == 0x2D // -
                       || byte == 0x2E // .
-              }) else {
+              })
+        else {
+            return nil
+        }
+
+        let labels = strippedHost.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return nil }
+
+        for label in labels {
+            guard !label.isEmpty,
+                  label.count <= 63,
+                  !label.hasPrefix("-"),
+                  !label.hasSuffix("-"),
+                  !label.hasPrefix("xn--")
+            else {
+                return nil
+            }
+        }
+
+        guard let tld = labels.last else { return nil }
+        // Reject local/internal pseudo-TLDs.
+        if tld == "local" || tld == "localhost" || tld == "internal" {
+            return nil
+        }
+
+        // Reject all-numeric TLDs (including IPv4 dotted quads) and hex IPv4 notations (`0x7f.0.0.1`, etc.).
+        func isDecimalOrHexLiteral(_ label: Substring) -> Bool {
+            if label.allSatisfy({ $0 >= "0" && $0 <= "9" }) {
+                return true
+            }
+            if label.hasPrefix("0x") && label.count > 2 {
+                return label.dropFirst(2).allSatisfy { ch in
+                    (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f")
+                }
+            }
+            return false
+        }
+
+        if isDecimalOrHexLiteral(tld) || labels.allSatisfy(isDecimalOrHexLiteral) {
             return nil
         }
 

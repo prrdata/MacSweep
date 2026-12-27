@@ -148,68 +148,102 @@ public enum MaintenanceService {
     ]
 
     public static func runUserTask(_ task: MaintenanceTask) async -> MaintenanceRunResult {
-        guard !task.requiresAdminCopyOnly else {
+        guard let matchedTask = Self.standardTasks.first(where: {
+            $0.id == task.id
+                && $0.executablePath == task.executablePath
+                && $0.arguments == task.arguments
+                && $0.requiresAdminCopyOnly == task.requiresAdminCopyOnly
+        }) else {
             return MaintenanceRunResult(
                 taskID: task.id,
                 taskTitle: task.title,
                 succeeded: false,
                 exitCode: -1,
-                output: "This task requires administrator privileges. Copy the command and run it explicitly in Terminal:\n\(task.commandPreview)"
+                output: "Blocked: maintenance task '\(task.id)' does not match any curated allowlisted task."
             )
         }
 
-        guard FileManager.default.isExecutableFile(atPath: task.executablePath) else {
+        guard !matchedTask.requiresAdminCopyOnly else {
             return MaintenanceRunResult(
-                taskID: task.id,
-                taskTitle: task.title,
+                taskID: matchedTask.id,
+                taskTitle: matchedTask.title,
+                succeeded: false,
+                exitCode: -1,
+                output: "This task requires administrator privileges. Copy the command and run it explicitly in Terminal:\n\(matchedTask.commandPreview)"
+            )
+        }
+
+        var resolvedExecutable = matchedTask.executablePath
+        if matchedTask.id == "brew-cleanup-dryrun",
+           !FileManager.default.isExecutableFile(atPath: resolvedExecutable),
+           FileManager.default.isExecutableFile(atPath: "/usr/local/bin/brew")
+        {
+            resolvedExecutable = "/usr/local/bin/brew"
+        }
+
+        guard FileManager.default.isExecutableFile(atPath: resolvedExecutable) else {
+            return MaintenanceRunResult(
+                taskID: matchedTask.id,
+                taskTitle: matchedTask.title,
                 succeeded: false,
                 exitCode: 127,
-                output: "Tool not installed at \(task.executablePath)."
+                output: "Tool not installed at \(resolvedExecutable)."
             )
         }
 
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: task.executablePath)
-                proc.arguments = task.arguments
+        let result = await SafeSubprocessRunner.run(
+            executablePath: resolvedExecutable,
+            arguments: matchedTask.arguments,
+            timeoutSeconds: 60
+        )
 
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                proc.standardOutput = outPipe
-                proc.standardError = errPipe
-
-                do {
-                    try proc.run()
-                    proc.waitUntilExit()
-                    let stdout = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                    let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                    let combined = [stdout, stderr]
-                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty }
-                        .joined(separator: "\n")
-
-                    continuation.resume(
-                        returning: MaintenanceRunResult(
-                            taskID: task.id,
-                            taskTitle: task.title,
-                            succeeded: proc.terminationStatus == 0,
-                            exitCode: proc.terminationStatus,
-                            output: combined.isEmpty ? "Completed cleanly (exit 0)." : combined
-                        )
-                    )
-                } catch {
-                    continuation.resume(
-                        returning: MaintenanceRunResult(
-                            taskID: task.id,
-                            taskTitle: task.title,
-                            succeeded: false,
-                            exitCode: -1,
-                            output: "Failed to launch task: \(error.localizedDescription)"
-                        )
-                    )
-                }
-            }
+        if let launchError = result.launchError {
+            return MaintenanceRunResult(
+                taskID: matchedTask.id,
+                taskTitle: matchedTask.title,
+                succeeded: false,
+                exitCode: result.exitCode,
+                output: "Failed to launch task: \(launchError)"
+            )
         }
+
+        if result.timedOut {
+            let suffix = result.combinedOutput.isEmpty ? "" : "\n\(result.combinedOutput)"
+            return MaintenanceRunResult(
+                taskID: matchedTask.id,
+                taskTitle: matchedTask.title,
+                succeeded: false,
+                exitCode: result.exitCode,
+                output: "Task timed out after 60 seconds and was terminated.\(suffix)"
+            )
+        }
+
+        if result.cancelled {
+            return MaintenanceRunResult(
+                taskID: matchedTask.id,
+                taskTitle: matchedTask.title,
+                succeeded: false,
+                exitCode: result.exitCode,
+                output: "Task was cancelled."
+            )
+        }
+
+        let combined = result.combinedOutput
+        let outputText: String
+        if combined.isEmpty {
+            outputText = result.succeeded
+                ? "Completed cleanly (exit 0)."
+                : "Task exited with status \(result.exitCode)."
+        } else {
+            outputText = combined
+        }
+
+        return MaintenanceRunResult(
+            taskID: matchedTask.id,
+            taskTitle: matchedTask.title,
+            succeeded: result.succeeded,
+            exitCode: result.exitCode,
+            output: outputText
+        )
     }
 }

@@ -37,30 +37,78 @@ public struct SafetyEngine: Sendable {
         associatedBundleIDs: [String] = [],
         isReadOnlyIndex: Bool = false
     ) -> ScanItem {
+        func makeBlockedItem(
+            path: String,
+            allowedRoot: String,
+            block: SafetyBlockReason,
+            reasonOverride: String? = nil,
+            modifiedAt: Date? = nil
+        ) -> ScanItem {
+            ScanItem(
+                path: path,
+                allowedRoot: allowedRoot,
+                category: category,
+                riskBadge: .protected,
+                sizeBytes: 0,
+                reason: reasonOverride ?? block.description,
+                fingerprint: nil,
+                associatedBundleID: associatedBundleID,
+                associatedBundleIDs: associatedBundleIDs,
+                modifiedAt: modifiedAt,
+                blockReason: block,
+                isReadOnlyIndex: isReadOnlyIndex
+            )
+        }
+
+        // 0. Reject empty/relative/NUL or explicit `..` parent traversal BEFORE any lexical normalization.
+        if rawPath.isEmpty || rawPath.contains("\0") || !rawPath.hasPrefix("/") {
+            return makeBlockedItem(
+                path: rawPath,
+                allowedRoot: rawRoot,
+                block: .invalidPath(detail: "Path is empty, relative, or contains NUL")
+            )
+        }
+        if PathCanonicalizer.containsParentTraversalSegment(rawPath) {
+            return makeBlockedItem(
+                path: rawPath,
+                allowedRoot: rawRoot,
+                block: .symlinkEscape(detail: "Path contains explicit parent traversal '..': \(rawPath)")
+            )
+        }
+        if rawRoot.isEmpty || rawRoot.contains("\0") || !rawRoot.hasPrefix("/") {
+            return makeBlockedItem(
+                path: rawPath,
+                allowedRoot: rawRoot,
+                block: .invalidPath(detail: "Allowed root is empty, relative, or contains NUL")
+            )
+        }
+        if PathCanonicalizer.containsParentTraversalSegment(rawRoot) {
+            return makeBlockedItem(
+                path: rawPath,
+                allowedRoot: rawRoot,
+                block: .symlinkEscape(detail: "Allowed root contains explicit parent traversal '..': \(rawRoot)")
+            )
+        }
+
         let normRoot = PathCanonicalizer.normalizeExistingRoot(rawRoot)
         let normPath = PathCanonicalizer.normalizeSystemPrefix(rawPath)
 
-        // 1. Static / running-app / credential blocklist check.
+        // 1. Static / running-app / credential / read-only blocklist check (do NOT walk blocked paths).
         if let block = blocklist.evaluate(
             path: normPath,
             stat: nil,
             associatedBundleID: associatedBundleID,
             associatedBundleIDs: associatedBundleIDs
         ) {
-            let size = ContentHasher.measureSizeNoFollow(at: normPath)
-            return ScanItem(
+            return makeBlockedItem(path: normPath, allowedRoot: normRoot, block: block)
+        }
+
+        // 1b. Enforce authorized root allowlist.
+        guard blocklist.isAuthorizedRoot(normRoot) else {
+            return makeBlockedItem(
                 path: normPath,
                 allowedRoot: normRoot,
-                category: category,
-                riskBadge: .protected,
-                sizeBytes: size,
-                reason: block.description,
-                fingerprint: nil,
-                associatedBundleID: associatedBundleID,
-                associatedBundleIDs: associatedBundleIDs,
-                modifiedAt: nil,
-                blockReason: block,
-                isReadOnlyIndex: isReadOnlyIndex
+                block: .outsideAllowedRoot(path: normRoot)
             )
         }
 
@@ -72,91 +120,59 @@ public struct SafetyEngine: Sendable {
             allowBrokenSymlink: allowBrokenSymlink
         ) {
         case .blocked(let block):
-            let size = ContentHasher.measureSizeNoFollow(at: normPath)
-            return ScanItem(
-                path: normPath,
-                allowedRoot: normRoot,
-                category: category,
-                riskBadge: .protected,
-                sizeBytes: size,
-                reason: block.description,
-                fingerprint: nil,
-                associatedBundleID: associatedBundleID,
-                modifiedAt: nil,
-                blockReason: block,
-                isReadOnlyIndex: isReadOnlyIndex
-            )
+            return makeBlockedItem(path: normPath, allowedRoot: normRoot, block: block)
 
         case .permissionDenied(let deniedPath, let detail):
-            return ScanItem(
+            return makeBlockedItem(
                 path: deniedPath,
                 allowedRoot: normRoot,
-                category: category,
-                riskBadge: .protected,
-                sizeBytes: 0,
-                reason: "Permission denied: \(detail)",
-                fingerprint: nil,
-                associatedBundleID: associatedBundleID,
-                modifiedAt: nil,
-                blockReason: .invalidPath(detail: "Permission denied: \(detail)"),
-                isReadOnlyIndex: isReadOnlyIndex
+                block: .invalidPath(detail: "Permission denied: \(detail)"),
+                reasonOverride: "Permission denied: \(detail)"
             )
 
         case .missing(let missingPath):
-            return ScanItem(
+            return makeBlockedItem(
                 path: missingPath,
                 allowedRoot: normRoot,
-                category: category,
-                riskBadge: .protected,
-                sizeBytes: 0,
-                reason: "Item no longer exists on disk",
-                fingerprint: nil,
-                associatedBundleID: associatedBundleID,
-                modifiedAt: nil,
-                blockReason: .invalidPath(detail: "Item missing"),
-                isReadOnlyIndex: isReadOnlyIndex
+                block: .invalidPath(detail: "Item missing"),
+                reasonOverride: "Item no longer exists on disk"
             )
 
         case .valid(let validated):
-            // 3. Post-lstat SIP / immutable / target check.
+            // 3. Post-lstat SIP / immutable / signed-bundle / target check.
             if let postBlock = blocklist.evaluate(
                 path: validated.canonicalPath,
                 stat: validated.stat,
                 associatedBundleID: associatedBundleID,
                 associatedBundleIDs: associatedBundleIDs
             ) {
-                let size = ContentHasher.measureSizeNoFollow(at: validated.canonicalPath)
-                return ScanItem(
+                return makeBlockedItem(
                     path: validated.canonicalPath,
                     allowedRoot: validated.allowedRoot,
-                    category: category,
-                    riskBadge: .protected,
-                    sizeBytes: size,
-                    reason: postBlock.description,
-                    fingerprint: nil,
-                    associatedBundleID: associatedBundleID,
-                    associatedBundleIDs: associatedBundleIDs,
-                    modifiedAt: validated.stat.modifiedDate,
-                    blockReason: postBlock,
-                    isReadOnlyIndex: isReadOnlyIndex
+                    block: postBlock,
+                    modifiedAt: validated.stat.modifiedDate
+                )
+            }
+
+            if validated.stat.entryType == .regularFile && validated.stat.linkCount > 1 {
+                return makeBlockedItem(
+                    path: validated.canonicalPath,
+                    allowedRoot: validated.allowedRoot,
+                    block: .unsupportedEntryType(
+                        detail: "Hardlinked regular file (link count \(validated.stat.linkCount)) at \(validated.canonicalPath)"
+                    ),
+                    modifiedAt: validated.stat.modifiedDate
                 )
             }
 
             if let target = validated.symlinkResolvedTarget,
                let targetBlock = blocklist.evaluate(path: target, stat: nil, associatedBundleID: nil)
             {
-                return ScanItem(
+                return makeBlockedItem(
                     path: validated.canonicalPath,
                     allowedRoot: validated.allowedRoot,
-                    category: category,
-                    riskBadge: .protected,
-                    sizeBytes: validated.stat.sizeBytes,
-                    reason: targetBlock.description,
-                    fingerprint: nil,
-                    associatedBundleID: associatedBundleID,
-                    modifiedAt: validated.stat.modifiedDate,
-                    blockReason: targetBlock,
-                    isReadOnlyIndex: isReadOnlyIndex
+                    block: targetBlock,
+                    modifiedAt: validated.stat.modifiedDate
                 )
             }
 
@@ -233,7 +249,18 @@ public struct SafetyEngine: Sendable {
             }
         }
 
+        var auditLogFailedInTrashMode = false
+
         for item in items {
+            if auditLogFailedInTrashMode {
+                let abortErr = SafetyError.trashMoveFailed(
+                    path: item.path,
+                    detail: "Aborted remaining batch items because audit log write failed; refusing Trash moves without Undo records"
+                )
+                results.append(ItemExecutionResult(item: item, status: .failed, error: abortErr))
+                continue
+            }
+
             if Task.isCancelled {
                 wasCancelled = true
                 let record = AuditRecord(
@@ -269,9 +296,18 @@ public struct SafetyEngine: Sendable {
                 continue
             }
 
-            let (singleResult, warning) = await processSingleItem(item: item, mode: mode, sessionID: sessionID)
+            let (singleResult, warning, didFailAuditWrite) = await processSingleItem(
+                item: item,
+                mode: mode,
+                sessionID: sessionID
+            )
             if let warning { auditWarnings.append(warning) }
             results.append(singleResult)
+
+            if mode == .trash && didFailAuditWrite {
+                auditLogFailedInTrashMode = true
+                auditWarnings.append("Aborted remaining items in Trash batch after audit log write failure to protect Undo guarantees")
+            }
         }
 
         return ExecutionReport(
@@ -289,7 +325,7 @@ public struct SafetyEngine: Sendable {
         item: ScanItem,
         mode: ExecutionMode,
         sessionID: UUID
-    ) async -> (ItemExecutionResult, String?) {
+    ) async -> (ItemExecutionResult, String?, Bool) {
         // Step 1: Full pre-flight & TOCTOU re-validation.
         let validated: ValidatedPathInfo
         switch toctouValidator.revalidateForTrash(item: item) {
@@ -323,10 +359,12 @@ public struct SafetyEngine: Sendable {
                 allowedRoot: validated.allowedRoot
             )
             var warning: String?
+            var failedAudit = false
             do {
                 try await auditLogger.append(record)
             } catch {
                 warning = "Audit write failed for dry-run preview of \(item.displayName): \(error)"
+                failedAudit = true
             }
             return (
                 ItemExecutionResult(
@@ -334,7 +372,8 @@ public struct SafetyEngine: Sendable {
                     status: .previewEligible,
                     auditRecordID: record.id
                 ),
-                warning
+                warning,
+                failedAudit
             )
         }
 
@@ -387,7 +426,7 @@ public struct SafetyEngine: Sendable {
             return await recordError(item: item, mode: mode, sessionID: sessionID, status: .failed, error: mappedError)
         }
 
-        // Step 6: Append full Undo-capable audit record.
+        // Step 6: Append full Undo-capable audit record using measured digest byte size.
         let record = AuditRecord(
             sessionID: sessionID,
             timestamp: Date(),
@@ -396,7 +435,7 @@ public struct SafetyEngine: Sendable {
             originalPath: validated.canonicalPath,
             trashPath: resultingTrashURL.path,
             entryType: validated.stat.entryType,
-            sizeBytes: item.sizeBytes,
+            sizeBytes: digest.measuredSizeBytes,
             hashAlgorithm: digest.algorithm,
             sha256: digest.hexDigest,
             deviceID: validated.stat.deviceID,
@@ -407,10 +446,12 @@ public struct SafetyEngine: Sendable {
             allowedRoot: validated.allowedRoot
         )
         var warning: String?
+        var failedAudit = false
         do {
             try await auditLogger.append(record)
         } catch {
             warning = "Moved \(item.displayName) to Trash at \(resultingTrashURL.path), but audit log write failed: \(error)"
+            failedAudit = true
         }
 
         return (
@@ -421,7 +462,8 @@ public struct SafetyEngine: Sendable {
                 digest: digest,
                 auditRecordID: record.id
             ),
-            warning
+            warning,
+            failedAudit
         )
     }
 
@@ -431,7 +473,7 @@ public struct SafetyEngine: Sendable {
         sessionID: UUID,
         status: ItemExecutionStatus,
         error: SafetyError
-    ) async -> (ItemExecutionResult, String?) {
+    ) async -> (ItemExecutionResult, String?, Bool) {
         let record = AuditRecord(
             sessionID: sessionID,
             timestamp: Date(),
@@ -450,14 +492,17 @@ public struct SafetyEngine: Sendable {
             errorMessage: error.description
         )
         var warning: String?
+        var failedAudit = false
         do {
             try await auditLogger.append(record)
         } catch {
             warning = "Audit write failed for error record of \(item.displayName): \(error)"
+            failedAudit = true
         }
         return (
             ItemExecutionResult(item: item, status: status, error: error, auditRecordID: record.id),
-            warning
+            warning,
+            failedAudit
         )
     }
 

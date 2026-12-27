@@ -95,11 +95,25 @@ struct VaultAuthLockAndHardeningTests {
             #expect(retryAfterSeconds <= 4.5)
         }
 
-        // Verify valid unlock resets failedUnlockAttempts and lockedUntilDate cleanly.
-        let resetStore = EncryptedVaultStore(
+        // Verify brute-force lockout PERSISTS across cold restarts on the same Keychain!
+        let coldRestartStore = EncryptedVaultStore(
             vaultFileURL: vaultFileURL,
             policy: .fastForTests,
             keychain: keychain,
+            biometrics: MockBiometricAuthProvider()
+        )
+        do {
+            try await coldRestartStore.unlock(masterPassword: masterPassword, secretKeyOverride: created.secretKey)
+            Issue.record("Expected persistent lockout across cold restart on same Keychain")
+        } catch VaultError.rateLimited(let retryAfterSeconds) {
+            #expect(retryAfterSeconds > 1.0)
+        }
+
+        // Verify valid unlock resets failedUnlockAttempts and lockedUntilDate cleanly on a fresh Keychain state.
+        let resetStore = EncryptedVaultStore(
+            vaultFileURL: vaultFileURL,
+            policy: .fastForTests,
+            keychain: InMemoryVaultKeychainStore(),
             biometrics: MockBiometricAuthProvider()
         )
         await #expect(throws: VaultError.authenticationFailed) {

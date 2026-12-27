@@ -7,6 +7,8 @@ import Foundation
 public enum PasswordStrengthAnalyzer {
     /// Assumed offline fast-hash GPU cracking rate (10 billion guesses per second).
     private static let offlineGuessesPerSecond: Double = 10_000_000_000.0
+    /// Maximum prefix length scanned by expensive pattern detectors to prevent CPU amplification on huge passwords.
+    private static let maxPatternScanLength = 256
 
     /// Curated offline dictionary of 200+ widely breached passwords (normalized lowercase).
     private static let commonBreachedPasswords: Set<String> = [
@@ -78,6 +80,13 @@ public enum PasswordStrengthAnalyzer {
         "rfvtgbyhn",
         "ujmik,ol."
     ]
+
+    /// Precomputed forward and reverse keyboard walk tracks to avoid repeated allocations per analysis.
+    private static let keyboardTracks: [[Character]] = keyboardRows.flatMap { row in
+        let forward = Array(row)
+        let reverse = Array(row.reversed())
+        return [forward, reverse]
+    }
 
     /// Evaluates password strength, entropy, pattern weaknesses, and estimated GPU crack time strictly offline.
     public static func analyze(_ password: String) -> PasswordStrengthReport {
@@ -201,6 +210,7 @@ public enum PasswordStrengthAnalyzer {
     /// under l33t-speak substitutions (`@->a`, `0->o`, `1->i/l`, `3->e`, `$->s`, etc.),
     /// or with a short trailing numeric/symbol suffix (e.g., `P@ssw0rd2024!`).
     public static func isCommonlyBreached(_ password: String) -> Bool {
+        guard password.count <= 64 else { return false }
         let lower = password.lowercased()
         if commonBreachedPasswords.contains(lower) {
             return true
@@ -341,18 +351,18 @@ public enum PasswordStrengthAnalyzer {
 
     /// Counts characters in consecutive identical runs of length >= 3 beyond the first character of each run.
     private static func repeatedCharacterExcessCount(in password: String) -> Int {
-        let chars = Array(password)
-        guard chars.count >= 3 else { return 0 }
-
         var excess = 0
-        var runLength = 1
-        for i in 1..<chars.count {
-            if chars[i] == chars[i - 1] {
+        var runLength = 0
+        var previous: Character?
+
+        for ch in password {
+            if ch == previous {
                 runLength += 1
             } else {
                 if runLength >= 3 {
                     excess += (runLength - 1)
                 }
+                previous = ch
                 runLength = 1
             }
         }
@@ -362,9 +372,11 @@ public enum PasswordStrengthAnalyzer {
         return excess
     }
 
-    /// Detects if the entire password (length >= 6) is a repetition of a short 1...4 character pattern.
+    /// Detects if the password (bounded to the first `maxPatternScanLength` characters)
+    /// is a repetition of a short 1...4 character pattern.
     private static func detectRepeatingPatternPeriod(in password: String) -> Int? {
-        let chars = Array(password.lowercased())
+        let bounded = password.prefix(maxPatternScanLength)
+        let chars = Array(bounded.lowercased())
         let n = chars.count
         guard n >= 6 else { return nil }
 
@@ -384,40 +396,39 @@ public enum PasswordStrengthAnalyzer {
         return nil
     }
 
-    /// Returns the maximum length of any contiguous keyboard walk (forward or reverse) found in the password.
+    /// Returns the maximum length of any contiguous keyboard walk (forward or reverse) found
+    /// within the first `maxPatternScanLength` characters of the password.
     private static func maxKeyboardWalkLength(in password: String) -> Int {
-        let lower = password.lowercased()
-        guard lower.count >= 4 else { return 0 }
+        let passChars = Array(password.prefix(maxPatternScanLength).lowercased())
+        guard passChars.count >= 4 else { return 0 }
 
         var best = 0
-        for row in keyboardRows {
-            let forward = row
-            let reverse = String(row.reversed())
-            for track in [forward, reverse] {
-                let trackChars = Array(track)
-                let passChars = Array(lower)
-                // Longest common substring between passChars and trackChars.
-                var prev = Array(repeating: 0, count: trackChars.count + 1)
-                for i in 1...passChars.count {
-                    var curr = Array(repeating: 0, count: trackChars.count + 1)
-                    for j in 1...trackChars.count {
-                        if passChars[i - 1] == trackChars[j - 1] {
-                            curr[j] = prev[j - 1] + 1
-                            if curr[j] > best {
-                                best = curr[j]
-                            }
+        for trackChars in keyboardTracks {
+            var prev = Array(repeating: 0, count: trackChars.count + 1)
+            var curr = Array(repeating: 0, count: trackChars.count + 1)
+            for i in 1...passChars.count {
+                let pChar = passChars[i - 1]
+                for j in 1...trackChars.count {
+                    if pChar == trackChars[j - 1] {
+                        let length = prev[j - 1] + 1
+                        curr[j] = length
+                        if length > best {
+                            best = length
                         }
+                    } else {
+                        curr[j] = 0
                     }
-                    prev = curr
                 }
+                swap(&prev, &curr)
             }
         }
         return best
     }
 
-    /// Returns the maximum length of any ascending or descending ASCII alphanumeric sequential run.
+    /// Returns the maximum length of any ascending or descending ASCII alphanumeric sequential run
+    /// within the first `maxPatternScanLength` characters of the password.
     private static func maxSequentialRunLength(in password: String) -> Int {
-        let scalars = Array(password.lowercased().unicodeScalars)
+        let scalars = Array(password.prefix(maxPatternScanLength).lowercased().unicodeScalars)
         guard scalars.count >= 4 else { return 0 }
 
         func isASCIIAlphaNum(_ s: UnicodeScalar) -> Bool {

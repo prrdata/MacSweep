@@ -65,6 +65,11 @@ public actor EncryptedVaultStore {
     private let keychain: any VaultKeychainStore
     private let biometrics: any BiometricAuthProvider
 
+    private static let minKDFIterations: UInt32 = 10_000
+    private static let maxKDFIterations: UInt32 = 5_000_000
+    private static let maxMasterPasswordUTF8Bytes = 4096
+    private static let maxVaultFileBytes = 100 * 1024 * 1024 // 100 MB
+
     public private(set) var isUnlocked: Bool = false
     public private(set) var vaultID: UUID?
     private var vaultDEK: SecureBytes?
@@ -72,7 +77,11 @@ public actor EncryptedVaultStore {
     private var decryptedItems: [UUID: VaultItem] = [:]
     public private(set) var failedUnlockAttempts: Int = 0
     public private(set) var lockedUntilDate: Date?
+    private var lockedUntilUptime: TimeInterval?
     public private(set) var lastActivityAt: Date = Date()
+    private var lastActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var isBiometricAuthInFlight: Bool = false
+    private var stateGeneration: UInt64 = 0
 
     private var persistedHeader: PersistedVaultHeader?
 
@@ -85,6 +94,14 @@ public actor EncryptedVaultStore {
         var wrappedVaultDEK: EncryptedBlob
         var keyVerifier: EncryptedBlob
         var rsaRecoveryEnvelope: RSARecoveryEnvelope?
+    }
+
+    private struct PersistedLockoutState: Codable, Sendable {
+        var failedAttempts: Int
+        var lockedUntilWallEpoch: TimeInterval?
+        var lockDurationSeconds: TimeInterval?
+        var lockedUntilUptime: TimeInterval?
+        var bootSessionUUID: String?
     }
 
     private struct RSARecoveryMetadata: Codable, Sendable {
@@ -131,6 +148,9 @@ public actor EncryptedVaultStore {
             throw VaultError.vaultAlreadyExists
         }
         try validateMasterPassword(masterPassword)
+        try validatePolicyIterations()
+
+        let shouldStoreBiometricKeys = enableBiometricUnlock && biometrics.canEvaluateBiometrics()
 
         let newVaultID = UUID()
         let secretKey = try VaultCryptoEngine.generateSecretKey()
@@ -181,18 +201,26 @@ public actor EncryptedVaultStore {
             rsaRecoveryEnvelope: nil
         )
 
-        // Persist device-only Secret Key (and optional biometric copies) to Keychain first,
-        // rolling back cleanly if atomic disk write fails.
+        // Persist device-only Secret Key (and optional biometric copies ONLY when hardware
+        // biometrics are actually available) to Keychain first, rolling back if disk write fails.
         var secretKeyData = Data(secretKey.utf8)
         defer { Self.zeroize(&secretKeyData) }
 
         try keychain.storeSecret(secretKeyData, account: Self.secretKeyAccount(for: newVaultID))
-        if enableBiometricUnlock {
+        if shouldStoreBiometricKeys {
             var reuseBytes = derived.reuseHMACKey.copyData()
             defer { Self.zeroize(&reuseBytes) }
             do {
-                try keychain.storeSecret(dekBytes, account: Self.biometricDEKAccount(for: newVaultID))
-                try keychain.storeSecret(reuseBytes, account: Self.biometricReuseKeyAccount(for: newVaultID))
+                try keychain.storeSecret(
+                    dekBytes,
+                    account: Self.biometricDEKAccount(for: newVaultID),
+                    biometricProtected: true
+                )
+                try keychain.storeSecret(
+                    reuseBytes,
+                    account: Self.biometricReuseKeyAccount(for: newVaultID),
+                    biometricProtected: true
+                )
             } catch {
                 try? keychain.deleteSecret(account: Self.secretKeyAccount(for: newVaultID))
                 try? keychain.deleteSecret(account: Self.biometricDEKAccount(for: newVaultID))
@@ -205,7 +233,7 @@ public actor EncryptedVaultStore {
             try writeVaultFileAtomically(file)
         } catch {
             try? keychain.deleteSecret(account: Self.secretKeyAccount(for: newVaultID))
-            if enableBiometricUnlock {
+            if shouldStoreBiometricKeys {
                 try? keychain.deleteSecret(account: Self.biometricDEKAccount(for: newVaultID))
                 try? keychain.deleteSecret(account: Self.biometricReuseKeyAccount(for: newVaultID))
             }
@@ -231,9 +259,11 @@ public actor EncryptedVaultStore {
             rsaRecoveryEnvelope: nil
         )
         self.isUnlocked = true
+        self.stateGeneration &+= 1
         self.failedUnlockAttempts = 0
         self.lockedUntilDate = nil
-        self.lastActivityAt = Date()
+        self.lockedUntilUptime = nil
+        self.recordActivity()
 
         committed = true
         return (vaultID: newVaultID, secretKey: secretKey)
@@ -241,32 +271,38 @@ public actor EncryptedVaultStore {
 
     // MARK: - Unlock, Biometrics & Lock
 
-    /// Unlocks the vault using Master Password + 128-bit Secret Key (2SKD), enforcing exponential
-    /// brute-force backoff (`failedUnlockAttempts >= 3` -> `2^(attempts-2)` seconds, capped at 60s),
-    /// unwrapping the Vault DEK, verifying `keyVerifier`, authenticating every item with per-item AAD,
-    /// and immediately wiping the 2SKD wrapping key.
+    /// Unlocks the vault using Master Password + 128-bit Secret Key (2SKD), enforcing persistent
+    /// tamper-resistant exponential brute-force backoff (`failedUnlockAttempts >= 3` -> `2^(attempts-2)`
+    /// seconds, capped at 60s), unwrapping the Vault DEK, verifying `keyVerifier`, authenticating
+    /// every item with per-item AAD, and immediately wiping the 2SKD wrapping key.
     public func unlock(masterPassword: String, secretKeyOverride: String? = nil) async throws {
         guard vaultExists() else {
             throw VaultError.vaultNotInitialized
         }
 
-        let now = Date()
-        if let lockedUntil = lockedUntilDate, now < lockedUntil {
-            throw VaultError.rateLimited(retryAfterSeconds: lockedUntil.timeIntervalSince(now))
-        }
+        try enforceInMemoryNotRateLimited()
 
         let file = try readVaultFile()
+        try enforceNotRateLimited(for: file.vaultID)
+
         guard file.version == EncryptedVaultFile.currentVersion else {
             throw VaultError.unsupportedVaultVersion(file.version)
         }
-
-        guard let salt = Data(base64Encoded: file.saltBase64), salt.count >= 16 else {
-            recordFailedUnlockAttempt()
+        guard file.kdfAlgorithm == EncryptedVaultFile.defaultKDFAlgorithm,
+              file.kdfIterations >= Self.minKDFIterations,
+              file.kdfIterations <= Self.maxKDFIterations
+        else {
+            recordFailedUnlockAttempt(for: file.vaultID)
             throw VaultError.authenticationFailed
         }
 
-        guard !masterPassword.isEmpty else {
-            recordFailedUnlockAttempt()
+        guard let salt = Data(base64Encoded: file.saltBase64), salt.count >= 16 else {
+            recordFailedUnlockAttempt(for: file.vaultID)
+            throw VaultError.authenticationFailed
+        }
+
+        guard !masterPassword.isEmpty, masterPassword.utf8.count <= Self.maxMasterPasswordUTF8Bytes else {
+            recordFailedUnlockAttempt(for: file.vaultID)
             throw VaultError.authenticationFailed
         }
 
@@ -275,12 +311,12 @@ public actor EncryptedVaultStore {
             resolvedSecretKey = override
         } else {
             guard var storedData = try keychain.loadSecret(account: Self.secretKeyAccount(for: file.vaultID)) else {
-                recordFailedUnlockAttempt()
+                recordFailedUnlockAttempt(for: file.vaultID)
                 throw VaultError.authenticationFailed
             }
             defer { Self.zeroize(&storedData) }
             guard let decoded = String(data: storedData, encoding: .utf8), !decoded.isEmpty else {
-                recordFailedUnlockAttempt()
+                recordFailedUnlockAttempt(for: file.vaultID)
                 throw VaultError.authenticationFailed
             }
             resolvedSecretKey = decoded
@@ -295,7 +331,7 @@ public actor EncryptedVaultStore {
                 iterations: file.kdfIterations
             )
         } catch {
-            recordFailedUnlockAttempt()
+            recordFailedUnlockAttempt(for: file.vaultID)
             throw VaultError.authenticationFailed
         }
         defer {
@@ -338,33 +374,76 @@ public actor EncryptedVaultStore {
             self.decryptedItems = itemsDict
             self.persistedHeader = header(from: file)
             self.isUnlocked = true
-            self.failedUnlockAttempts = 0
-            self.lockedUntilDate = nil
-            self.lastActivityAt = Date()
+            self.stateGeneration &+= 1
+            self.clearLockoutState(for: file.vaultID)
+            self.recordActivity()
             unlockedSuccessfully = true
         } catch {
-            recordFailedUnlockAttempt()
+            recordFailedUnlockAttempt(for: file.vaultID)
             throw VaultError.authenticationFailed
         }
     }
 
     /// Unlocks the vault via user-present Touch ID / macOS LocalAuthentication using
     /// the device-only Keychain-stored Vault DEK and Reuse HMAC key, verifying all AAD tags.
+    /// Enforces persistent brute-force lockout and actor reentrancy guards across the biometric suspension point.
     public func unlockWithBiometrics() async throws {
         guard vaultExists() else {
             throw VaultError.vaultNotInitialized
         }
 
-        let file = try readVaultFile()
-        guard file.version == EncryptedVaultFile.currentVersion else {
-            throw VaultError.unsupportedVaultVersion(file.version)
+        guard !isBiometricAuthInFlight else {
+            throw VaultError.biometricDenied(detail: "Biometric authentication is already in progress")
+        }
+
+        try enforceInMemoryNotRateLimited()
+
+        let preAuthFile = try readVaultFile()
+        try enforceNotRateLimited(for: preAuthFile.vaultID)
+
+        guard preAuthFile.version == EncryptedVaultFile.currentVersion else {
+            throw VaultError.unsupportedVaultVersion(preAuthFile.version)
+        }
+        guard preAuthFile.kdfAlgorithm == EncryptedVaultFile.defaultKDFAlgorithm,
+              preAuthFile.kdfIterations >= Self.minKDFIterations,
+              preAuthFile.kdfIterations <= Self.maxKDFIterations
+        else {
+            recordFailedUnlockAttempt(for: preAuthFile.vaultID)
+            throw VaultError.authenticationFailed
         }
 
         guard biometrics.canEvaluateBiometrics() else {
             throw VaultError.biometricUnavailable(detail: "Touch ID / biometric authentication is not available on this Mac")
         }
 
+        let capturedGeneration = stateGeneration
+        isBiometricAuthInFlight = true
+        defer { isBiometricAuthInFlight = false }
+
         try await biometrics.authenticate(reason: "Unlock your MacSweep Encrypted Password Vault")
+
+        // Guard against concurrent lock/unlock/recovery while suspended on biometric prompt.
+        guard !isUnlocked, stateGeneration == capturedGeneration else {
+            throw VaultError.biometricDenied(detail: "Vault state changed while awaiting biometric authentication")
+        }
+        guard vaultExists() else {
+            throw VaultError.vaultNotInitialized
+        }
+
+        // Re-read vault.msvault after suspension so decryption operates strictly on fresh on-disk state.
+        let file = try readVaultFile()
+        try enforceNotRateLimited(for: file.vaultID)
+
+        guard file.version == EncryptedVaultFile.currentVersion else {
+            throw VaultError.unsupportedVaultVersion(file.version)
+        }
+        guard file.kdfAlgorithm == EncryptedVaultFile.defaultKDFAlgorithm,
+              file.kdfIterations >= Self.minKDFIterations,
+              file.kdfIterations <= Self.maxKDFIterations
+        else {
+            recordFailedUnlockAttempt(for: file.vaultID)
+            throw VaultError.authenticationFailed
+        }
 
         guard var dekData = try keychain.loadSecret(account: Self.biometricDEKAccount(for: file.vaultID)),
               var reuseData = try keychain.loadSecret(account: Self.biometricReuseKeyAccount(for: file.vaultID))
@@ -379,6 +458,7 @@ public actor EncryptedVaultStore {
         }
 
         guard dekData.count == 32, reuseData.count == 32 else {
+            recordFailedUnlockAttempt(for: file.vaultID)
             throw VaultError.authenticationFailed
         }
 
@@ -393,7 +473,13 @@ public actor EncryptedVaultStore {
             }
         }
 
-        let itemsDict = try verifyAndDecryptVaultContents(file: file, vaultDEK: candidateDEK)
+        let itemsDict: [UUID: VaultItem]
+        do {
+            itemsDict = try verifyAndDecryptVaultContents(file: file, vaultDEK: candidateDEK)
+        } catch {
+            recordFailedUnlockAttempt(for: file.vaultID)
+            throw VaultError.authenticationFailed
+        }
 
         vaultDEK?.wipe()
         reuseHMACKey?.wipe()
@@ -404,9 +490,9 @@ public actor EncryptedVaultStore {
         self.decryptedItems = itemsDict
         self.persistedHeader = header(from: file)
         self.isUnlocked = true
-        self.failedUnlockAttempts = 0
-        self.lockedUntilDate = nil
-        self.lastActivityAt = Date()
+        self.stateGeneration &+= 1
+        self.clearLockoutState(for: file.vaultID)
+        self.recordActivity()
         unlockedSuccessfully = true
     }
 
@@ -420,13 +506,17 @@ public actor EncryptedVaultStore {
         decryptedItems.removeAll(keepingCapacity: false)
         persistedHeader = nil
         isUnlocked = false
+        stateGeneration &+= 1
     }
 
-    /// Locks the vault automatically if idle duration since `lastActivityAt` meets or exceeds `policy.autoLockIdleSeconds`.
-    /// Returns `true` if the vault was locked by this check.
+    /// Locks the vault automatically if idle duration since `lastActivityAt` (wall clock OR monotonic uptime)
+    /// meets or exceeds `policy.autoLockIdleSeconds`. Returns `true` if the vault was locked by this check.
     public func checkIdleAutoLock(now: Date = Date()) -> Bool {
         guard isUnlocked else { return false }
-        if now.timeIntervalSince(lastActivityAt) >= policy.autoLockIdleSeconds {
+        let idleLimit = policy.autoLockIdleSeconds
+        let wallElapsed = now.timeIntervalSince(lastActivityAt)
+        let monotonicElapsed = ProcessInfo.processInfo.systemUptime - lastActivityUptime
+        if !idleLimit.isFinite || idleLimit <= 0 || wallElapsed >= idleLimit || monotonicElapsed >= idleLimit {
             lock()
             return true
         }
@@ -438,7 +528,7 @@ public actor EncryptedVaultStore {
     /// Lists all decrypted vault items sorted deterministically (requires unlocked vault).
     public func listItems() throws -> [VaultItem] {
         _ = try requireUnlockedSession()
-        lastActivityAt = Date()
+        recordActivity()
         return decryptedItems.values.sorted { lhs, rhs in
             let titleCmp = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
             if titleCmp != .orderedSame {
@@ -456,7 +546,7 @@ public actor EncryptedVaultStore {
     /// and saves the vault atomically with `0600` permissions.
     public func upsertItem(_ item: VaultItem) throws {
         let session = try requireUnlockedSession()
-        lastActivityAt = Date()
+        recordActivity()
 
         let previous = decryptedItems[item.id]
         decryptedItems[item.id] = item
@@ -475,7 +565,7 @@ public actor EncryptedVaultStore {
     /// Batch inserts or updates multiple `VaultItem` entries with a single atomic `0600` save.
     public func upsertItems(_ items: [VaultItem]) throws {
         let session = try requireUnlockedSession()
-        lastActivityAt = Date()
+        recordActivity()
         guard !items.isEmpty else { return }
 
         let snapshot = decryptedItems
@@ -490,10 +580,62 @@ public actor EncryptedVaultStore {
         }
     }
 
+    /// Safely records Watchtower breach-check counts ONLY on still-existing items whose current
+    /// `password` still matches the audited password, preventing stale async Watchtower checks
+    /// from resurrecting deleted logins or overwriting concurrent edits/rotations.
+    public func recordBreachCounts(
+        _ updates: [UUID: (password: String, count: Int, checkedAt: Date)]
+    ) throws {
+        let session = try requireUnlockedSession()
+        recordActivity()
+        guard !updates.isEmpty else { return }
+
+        let snapshot = decryptedItems
+        var didMutate = false
+
+        for (itemID, update) in updates {
+            guard var item = decryptedItems[itemID] else { continue }
+            var currentPasswordBytes = Data(item.password.utf8)
+            var auditedPasswordBytes = Data(update.password.utf8)
+            let passwordMatches = VaultCryptoEngine.constantTimeEqual(
+                currentPasswordBytes,
+                auditedPasswordBytes
+            )
+            Self.zeroize(&currentPasswordBytes)
+            Self.zeroize(&auditedPasswordBytes)
+            guard passwordMatches else {
+                continue
+            }
+
+            let sanitizedCount = max(0, update.count)
+            let newRotationStatus: RotationStatus = sanitizedCount > 0 ? .needsRotation : item.rotationStatus
+
+            if item.knownBreachCount != sanitizedCount
+                || item.lastBreachCheckedAt != update.checkedAt
+                || item.rotationStatus != newRotationStatus
+            {
+                item.knownBreachCount = sanitizedCount
+                item.lastBreachCheckedAt = update.checkedAt
+                item.rotationStatus = newRotationStatus
+                decryptedItems[itemID] = item
+                didMutate = true
+            }
+        }
+
+        guard didMutate else { return }
+
+        do {
+            try persistUnlockedVault(session: session)
+        } catch {
+            decryptedItems = snapshot
+            throw error
+        }
+    }
+
     /// Deletes a `VaultItem` by `id` and atomically saves the vault (`0600`).
     public func deleteItem(id: UUID) throws {
         let session = try requireUnlockedSession()
-        lastActivityAt = Date()
+        recordActivity()
 
         guard let removed = decryptedItems.removeValue(forKey: id) else {
             throw VaultError.itemNotFound(id)
@@ -511,7 +653,10 @@ public actor EncryptedVaultStore {
     /// sets `rotationStatus = .rotated`, and saves atomically.
     public func rotatePassword(itemID: UUID, newPassword: String, reason: String) throws -> VaultItem {
         let session = try requireUnlockedSession()
-        lastActivityAt = Date()
+        guard !newPassword.isEmpty else {
+            throw VaultError.cryptoFailure(detail: "New password must not be empty")
+        }
+        recordActivity()
 
         guard var item = decryptedItems[itemID] else {
             throw VaultError.itemNotFound(itemID)
@@ -547,7 +692,7 @@ public actor EncryptedVaultStore {
         keySizeBits: Int = 4096
     ) throws -> (envelope: RSARecoveryEnvelope, privateKeyPEM: String) {
         let session = try requireUnlockedSession()
-        lastActivityAt = Date()
+        recordActivity()
 
         let keyPair = try VaultCryptoEngine.generateRSAKeyPair(keySizeBits: keySizeBits)
         let metadata = RSARecoveryMetadata(
@@ -589,15 +734,18 @@ public actor EncryptedVaultStore {
     }
 
     /// Recovers a locked vault using its offline `RSARecoveryEnvelope` and PEM private key:
-    /// unwraps the Vault DEK via `RSA-OAEP-SHA256`, verifies and decrypts all vault items,
-    /// re-wraps the Vault DEK under a brand-new Master Password + fresh 128-bit Secret Key (2SKD),
-    /// saves atomically (`0600`), unlocks the vault, and returns the new Secret Key.
+    /// unwraps the old Vault DEK via `RSA-OAEP-SHA256`, verifies and decrypts all vault items,
+    /// rotates to a brand-new 32-byte Vault DEK, re-encrypts every item and verifier under the
+    /// new DEK, clears the retired `rsaRecoveryEnvelope`, wraps the new DEK under a brand-new
+    /// Master Password + fresh 128-bit Secret Key (2SKD), stages Keychain updates with rollback
+    /// on disk failure, saves atomically (`0600`), unlocks the vault, and returns the new Secret Key.
     public func recoverVaultUsingRSA(
         envelope: RSARecoveryEnvelope,
         privateKeyPEM: String,
         newMasterPassword: String
     ) throws -> String {
         try validateMasterPassword(newMasterPassword)
+        try validatePolicyIterations()
         guard vaultExists() else {
             throw VaultError.vaultNotInitialized
         }
@@ -606,27 +754,27 @@ public actor EncryptedVaultStore {
         guard file.version == EncryptedVaultFile.currentVersion else {
             throw VaultError.unsupportedVaultVersion(file.version)
         }
+        guard file.kdfAlgorithm == EncryptedVaultFile.defaultKDFAlgorithm,
+              file.kdfIterations >= Self.minKDFIterations,
+              file.kdfIterations <= Self.maxKDFIterations
+        else {
+            throw VaultError.authenticationFailed
+        }
         guard envelope.vaultID == file.vaultID else {
             throw VaultError.authenticationFailed
         }
 
         let privateKey = try VaultCryptoEngine.parseRSAPrivateKey(fromPEM: privateKeyPEM)
-        let (recoveredDEK, _) = try VaultCryptoEngine.unwrapVaultKeyWithRSA(
+        let (recoveredOldDEK, _) = try VaultCryptoEngine.unwrapVaultKeyWithRSA(
             envelope: envelope,
             privateKey: privateKey
         )
+        defer { recoveredOldDEK.wipe() }
 
-        var committed = false
-        var newReuseKey: SecureBytes?
-        defer {
-            if !committed {
-                recoveredDEK.wipe()
-                newReuseKey?.wipe()
-            }
-        }
+        let itemsDict = try verifyAndDecryptVaultContents(file: file, vaultDEK: recoveredOldDEK)
 
-        let itemsDict = try verifyAndDecryptVaultContents(file: file, vaultDEK: recoveredDEK)
-
+        // Rotate away from the old/potentially compromised DEK to a brand-new 256-bit DEK.
+        let newDEK = try SecureBytes.random(count: 32)
         let newSecretKey = try VaultCryptoEngine.generateSecretKey()
         let newSalt = try VaultCryptoEngine.generateRandomBytes(count: 32)
         let newDerived = try VaultCryptoEngine.deriveKeys2SKD(
@@ -635,29 +783,35 @@ public actor EncryptedVaultStore {
             salt: newSalt,
             iterations: policy.pbkdf2Iterations
         )
-        newReuseKey = newDerived.reuseHMACKey
         defer {
             newDerived.vaultWrappingKey.wipe()
         }
 
-        var dekBytes = recoveredDEK.copyData()
-        defer { Self.zeroize(&dekBytes) }
+        var committed = false
+        defer {
+            if !committed {
+                newDEK.wipe()
+                newDerived.reuseHMACKey.wipe()
+            }
+        }
+
+        var newDEKBytes = newDEK.copyData()
+        defer { Self.zeroize(&newDEKBytes) }
 
         let newWrappedDEK = try VaultCryptoEngine.sealAESGCM(
-            plaintext: dekBytes,
+            plaintext: newDEKBytes,
             key: newDerived.vaultWrappingKey,
             aad: Self.dekAAD(vaultID: file.vaultID)
         )
         let newKeyVerifier = try VaultCryptoEngine.sealAESGCM(
             plaintext: Self.verifierPlaintext(vaultID: file.vaultID),
-            key: recoveredDEK,
+            key: newDEK,
             aad: Self.verifierAAD(vaultID: file.vaultID)
         )
-
         let encryptedRecords = try encryptAllItems(
             itemsDict,
             vaultID: file.vaultID,
-            vaultDEK: recoveredDEK
+            vaultDEK: newDEK
         )
 
         let updatedFile = EncryptedVaultFile(
@@ -669,100 +823,159 @@ public actor EncryptedVaultStore {
             wrappedVaultDEK: newWrappedDEK,
             keyVerifier: newKeyVerifier,
             items: encryptedRecords,
-            rsaRecoveryEnvelope: file.rsaRecoveryEnvelope ?? envelope
+            rsaRecoveryEnvelope: nil
         )
 
-        try writeVaultFileAtomically(updatedFile)
+        // Snapshot previous Keychain Secret Key so we can roll back cleanly if atomic disk write fails.
+        let secretAccount = Self.secretKeyAccount(for: file.vaultID)
+        var previousSecretKeyData: Data = (try? keychain.loadSecret(account: secretAccount)) ?? Data()
+        let hadPreviousSecretKey = !previousSecretKeyData.isEmpty
+        defer { Self.zeroize(&previousSecretKeyData) }
+        let hadBiometricKeys = (try? keychain.hasSecret(account: Self.biometricDEKAccount(for: file.vaultID))) ?? false
 
         var newSecretKeyData = Data(newSecretKey.utf8)
         defer { Self.zeroize(&newSecretKeyData) }
-        try keychain.storeSecret(newSecretKeyData, account: Self.secretKeyAccount(for: file.vaultID))
 
-        // Keep biometric Keychain copies in sync if biometric unlock was previously enabled.
-        if let existingBioDEK = try? keychain.loadSecret(account: Self.biometricDEKAccount(for: file.vaultID)),
-           !existingBioDEK.isEmpty {
-            var mutableExisting = existingBioDEK
-            Self.zeroize(&mutableExisting)
+        try keychain.storeSecret(newSecretKeyData, account: secretAccount)
 
-            var reuseBytes = newDerived.reuseHMACKey.copyData()
-            defer { Self.zeroize(&reuseBytes) }
-            try keychain.storeSecret(dekBytes, account: Self.biometricDEKAccount(for: file.vaultID))
-            try keychain.storeSecret(reuseBytes, account: Self.biometricReuseKeyAccount(for: file.vaultID))
+        do {
+            try writeVaultFileAtomically(updatedFile)
+        } catch {
+            if hadPreviousSecretKey {
+                try? keychain.storeSecret(previousSecretKeyData, account: secretAccount)
+            } else {
+                try? keychain.deleteSecret(account: secretAccount)
+            }
+            throw error
         }
 
+        // Disk and primary Keychain Secret Key are now durably committed — update memory immediately.
         vaultDEK?.wipe()
         reuseHMACKey?.wipe()
 
         self.vaultID = file.vaultID
-        self.vaultDEK = recoveredDEK
+        self.vaultDEK = newDEK
         self.reuseHMACKey = newDerived.reuseHMACKey
         self.decryptedItems = itemsDict
         self.persistedHeader = header(from: updatedFile)
         self.isUnlocked = true
-        self.failedUnlockAttempts = 0
-        self.lockedUntilDate = nil
-        self.lastActivityAt = Date()
-
+        self.stateGeneration &+= 1
+        self.clearLockoutState(for: file.vaultID)
+        self.recordActivity()
         committed = true
+
+        // Sync biometric Keychain copies to the rotated DEK if biometrics were previously enabled;
+        // if biometric hardware is unavailable or update fails, purge the stale retired biometric keys.
+        if hadBiometricKeys {
+            if biometrics.canEvaluateBiometrics() {
+                var newReuseBytes = newDerived.reuseHMACKey.copyData()
+                defer { Self.zeroize(&newReuseBytes) }
+                do {
+                    try keychain.storeSecret(
+                        newDEKBytes,
+                        account: Self.biometricDEKAccount(for: file.vaultID),
+                        biometricProtected: true
+                    )
+                    try keychain.storeSecret(
+                        newReuseBytes,
+                        account: Self.biometricReuseKeyAccount(for: file.vaultID),
+                        biometricProtected: true
+                    )
+                } catch {
+                    try? keychain.deleteSecret(account: Self.biometricDEKAccount(for: file.vaultID))
+                    try? keychain.deleteSecret(account: Self.biometricReuseKeyAccount(for: file.vaultID))
+                }
+            } else {
+                try? keychain.deleteSecret(account: Self.biometricDEKAccount(for: file.vaultID))
+                try? keychain.deleteSecret(account: Self.biometricReuseKeyAccount(for: file.vaultID))
+            }
+        }
+
         return newSecretKey
     }
 
     // MARK: - Master Password Change (Re-Keys Vault Wrapping Without Losing Items)
 
     /// Re-keys the encrypted vault under a new Master Password while keeping all items encrypted with the vault DEK.
-    /// Verifies `currentPassword` + Secret Key first, generates a fresh 256-bit salt, re-wraps the vault DEK,
-    /// and preserves the existing Secret Key (so previously saved Secret Keys remain valid) while updating atomic `0600` storage.
+    /// Enforces idle auto-lock and persistent brute-force rate limiting, verifies `currentPassword` + Secret Key first,
+    /// generates a fresh 256-bit salt, re-wraps the vault DEK, updates in-memory state immediately after atomic
+    /// `0600` disk commit, and safely syncs any biometric reuse key without reverting disk state.
     public func changeMasterPassword(
         currentPassword: String,
         newPassword: String,
         secretKeyOverride: String? = nil
     ) throws {
-        guard isUnlocked, let currentVaultID = vaultID, let dek = vaultDEK, !dek.isWiped else {
-            throw VaultError.vaultLocked
-        }
+        let session = try requireUnlockedSession()
+        let currentVaultID = session.vaultID
+        let dek = session.vaultDEK
+
+        try enforceNotRateLimited(for: currentVaultID)
         try validateMasterPassword(newPassword)
+        try validatePolicyIterations()
+        recordActivity()
 
         let file = try readVaultFile()
-        guard file.vaultID == currentVaultID else {
+        guard file.version == EncryptedVaultFile.currentVersion else {
+            throw VaultError.unsupportedVaultVersion(file.version)
+        }
+        guard file.vaultID == currentVaultID,
+              file.kdfAlgorithm == EncryptedVaultFile.defaultKDFAlgorithm,
+              file.kdfIterations >= Self.minKDFIterations,
+              file.kdfIterations <= Self.maxKDFIterations
+        else {
+            recordFailedUnlockAttempt(for: currentVaultID)
             throw VaultError.authenticationFailed
         }
         guard let oldSalt = Data(base64Encoded: file.saltBase64), oldSalt.count >= 16 else {
+            recordFailedUnlockAttempt(for: currentVaultID)
+            throw VaultError.authenticationFailed
+        }
+
+        guard !currentPassword.isEmpty, currentPassword.utf8.count <= Self.maxMasterPasswordUTF8Bytes else {
+            recordFailedUnlockAttempt(for: currentVaultID)
             throw VaultError.authenticationFailed
         }
 
         let secretKey: String
         if let override = secretKeyOverride, !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             secretKey = VaultCryptoEngine.normalizeSecretKey(override)
-        } else if let loaded = try keychain.loadSecret(account: Self.secretKeyAccount(for: currentVaultID)) {
-            var mutableLoaded = loaded
-            defer { Self.zeroize(&mutableLoaded) }
-            guard let decoded = String(data: mutableLoaded, encoding: .utf8), !decoded.isEmpty else {
+        } else if var loaded = try keychain.loadSecret(account: Self.secretKeyAccount(for: currentVaultID)) {
+            defer { Self.zeroize(&loaded) }
+            guard let decoded = String(data: loaded, encoding: .utf8), !decoded.isEmpty else {
+                recordFailedUnlockAttempt(for: currentVaultID)
                 throw VaultError.authenticationFailed
             }
             secretKey = VaultCryptoEngine.normalizeSecretKey(decoded)
         } else {
+            recordFailedUnlockAttempt(for: currentVaultID)
             throw VaultError.authenticationFailed
         }
 
         // 1. Verify current Master Password + Secret Key by unwrapping the on-disk DEK.
-        let oldDerived = try VaultCryptoEngine.deriveKeys2SKD(
-            masterPassword: currentPassword,
-            secretKey: secretKey,
-            salt: oldSalt,
-            iterations: file.kdfIterations
-        )
-        defer { oldDerived.wipeAll() }
-
-        var verifiedDEKBytes = try VaultCryptoEngine.openAESGCM(
-            blob: file.wrappedVaultDEK,
-            key: oldDerived.vaultWrappingKey,
-            aad: Self.dekAAD(vaultID: currentVaultID)
-        )
-        defer { Self.zeroize(&verifiedDEKBytes) }
-
         var activeDEKBytes = dek.copyData()
         defer { Self.zeroize(&activeDEKBytes) }
-        guard VaultCryptoEngine.constantTimeEqual(verifiedDEKBytes, activeDEKBytes) else {
+
+        do {
+            let oldDerived = try VaultCryptoEngine.deriveKeys2SKD(
+                masterPassword: currentPassword,
+                secretKey: secretKey,
+                salt: oldSalt,
+                iterations: file.kdfIterations
+            )
+            defer { oldDerived.wipeAll() }
+
+            var verifiedDEKBytes = try VaultCryptoEngine.openAESGCM(
+                blob: file.wrappedVaultDEK,
+                key: oldDerived.vaultWrappingKey,
+                aad: Self.dekAAD(vaultID: currentVaultID)
+            )
+            defer { Self.zeroize(&verifiedDEKBytes) }
+
+            guard VaultCryptoEngine.constantTimeEqual(verifiedDEKBytes, activeDEKBytes) else {
+                throw VaultError.authenticationFailed
+            }
+        } catch {
+            recordFailedUnlockAttempt(for: currentVaultID)
             throw VaultError.authenticationFailed
         }
 
@@ -805,21 +1018,25 @@ public actor EncryptedVaultStore {
         )
         try writeVaultFileAtomically(updatedFile)
 
-        // Sync biometric reuse key if biometrics were enabled.
-        if let existingBioDEK = try? keychain.loadSecret(account: Self.biometricDEKAccount(for: currentVaultID)),
-           !existingBioDEK.isEmpty {
-            var mutableExisting = existingBioDEK
-            Self.zeroize(&mutableExisting)
-            var newReuseBytes = newDerived.reuseHMACKey.copyData()
-            defer { Self.zeroize(&newReuseBytes) }
-            try keychain.storeSecret(newReuseBytes, account: Self.biometricReuseKeyAccount(for: currentVaultID))
-        }
-
+        // Immediately synchronize in-memory state with the committed disk file before Keychain biometric sync
+        // so memory NEVER lags behind on-disk wrappedVaultDEK / saltBase64.
         self.reuseHMACKey?.wipe()
         self.reuseHMACKey = newDerived.reuseHMACKey
         self.persistedHeader = header(from: updatedFile)
-        self.lastActivityAt = Date()
+        self.clearLockoutState(for: currentVaultID)
+        self.recordActivity()
         committed = true
+
+        // Safely sync biometric reuse key if biometrics were enabled without reverting disk state.
+        if (try? keychain.hasSecret(account: Self.biometricDEKAccount(for: currentVaultID))) == true {
+            var newReuseBytes = newDerived.reuseHMACKey.copyData()
+            defer { Self.zeroize(&newReuseBytes) }
+            try? keychain.storeSecret(
+                newReuseBytes,
+                account: Self.biometricReuseKeyAccount(for: currentVaultID),
+                biometricProtected: true
+            )
+        }
     }
 
     // MARK: - Watchtower Blinded Reuse Fingerprinting
@@ -827,10 +1044,13 @@ public actor EncryptedVaultStore {
     /// Computes a vault-scoped blinded `HMAC-SHA256` fingerprint of `password` using the unlocked
     /// `reuseHMACKey` so Watchtower can group reused passwords without ever storing or comparing plaintext.
     public func reuseKeyFingerprint(for password: String) throws -> String {
+        if checkIdleAutoLock() {
+            throw VaultError.vaultLocked
+        }
         guard isUnlocked, let reuseKey = reuseHMACKey, !reuseKey.isWiped else {
             throw VaultError.vaultLocked
         }
-        lastActivityAt = Date()
+        recordActivity()
 
         var payload = Data("macsweep:v1:reuse:".utf8)
         payload.append(Data(password.utf8))
@@ -841,24 +1061,197 @@ public actor EncryptedVaultStore {
 
     // MARK: - Private Vault Helpers
 
+    private func recordActivity(at now: Date = Date()) {
+        lastActivityAt = now
+        lastActivityUptime = ProcessInfo.processInfo.systemUptime
+    }
+
     private func validateMasterPassword(_ masterPassword: String) throws {
         guard masterPassword.count >= policy.minimumMasterPasswordLength else {
             throw VaultError.invalidMasterPassword(
                 detail: "Master password must be at least \(policy.minimumMasterPasswordLength) characters"
             )
         }
-    }
-
-    private func recordFailedUnlockAttempt() {
-        failedUnlockAttempts += 1
-        if failedUnlockAttempts >= 3 {
-            let exponent = min(failedUnlockAttempts - 2, 10)
-            let delaySeconds = min(pow(2.0, Double(exponent)), 60.0)
-            lockedUntilDate = Date().addingTimeInterval(delaySeconds)
+        guard !masterPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw VaultError.invalidMasterPassword(
+                detail: "Master password must not be whitespace-only"
+            )
+        }
+        guard masterPassword.utf8.count <= Self.maxMasterPasswordUTF8Bytes else {
+            throw VaultError.invalidMasterPassword(
+                detail: "Master password must not exceed \(Self.maxMasterPasswordUTF8Bytes) bytes"
+            )
         }
     }
 
+    private func validatePolicyIterations() throws {
+        guard policy.pbkdf2Iterations >= Self.minKDFIterations,
+              policy.pbkdf2Iterations <= Self.maxKDFIterations
+        else {
+            throw VaultError.cryptoFailure(
+                detail: "Vault policy PBKDF2 iterations (\(policy.pbkdf2Iterations)) must be within \(Self.minKDFIterations)...\(Self.maxKDFIterations)"
+            )
+        }
+    }
+
+    private func enforceInMemoryNotRateLimited(now: Date = Date()) throws {
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        if let targetUptime = lockedUntilUptime {
+            let remaining = targetUptime - uptimeNow
+            if remaining > 0 {
+                lockedUntilDate = now.addingTimeInterval(remaining)
+                throw VaultError.rateLimited(retryAfterSeconds: remaining)
+            }
+            lockedUntilUptime = nil
+            lockedUntilDate = nil
+        } else if let targetDate = lockedUntilDate {
+            let remaining = targetDate.timeIntervalSince(now)
+            if remaining > 0 {
+                throw VaultError.rateLimited(retryAfterSeconds: remaining)
+            }
+            lockedUntilDate = nil
+        }
+    }
+
+    private func enforceNotRateLimited(for vaultID: UUID, now: Date = Date()) throws {
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        let currentBoot = Self.currentBootSessionUUID()
+
+        var effectiveAttempts = failedUnlockAttempts
+        var remaining: TimeInterval = 0
+
+        if let memUptime = lockedUntilUptime {
+            remaining = max(remaining, memUptime - uptimeNow)
+        } else if let memDate = lockedUntilDate {
+            remaining = max(remaining, memDate.timeIntervalSince(now))
+        }
+
+        if let rawData = try? keychain.loadSecret(account: Self.lockoutStateAccount(for: vaultID)),
+           !rawData.isEmpty
+        {
+            guard let persisted = try? Self.makeJSONDecoder().decode(PersistedLockoutState.self, from: rawData) else {
+                // Fail-closed if persisted lockout metadata was corrupted.
+                lockedUntilDate = now.addingTimeInterval(60.0)
+                lockedUntilUptime = uptimeNow + 60.0
+                throw VaultError.rateLimited(retryAfterSeconds: 60.0)
+            }
+
+            effectiveAttempts = max(effectiveAttempts, persisted.failedAttempts)
+
+            let persistedRemaining: TimeInterval
+            if let savedBoot = persisted.bootSessionUUID,
+               let curBoot = currentBoot,
+               savedBoot == curBoot,
+               let targetUptime = persisted.lockedUntilUptime
+            {
+                // Same boot session: monotonic systemUptime is immune to wall-clock manipulation.
+                persistedRemaining = max(0, targetUptime - uptimeNow)
+            } else if let targetWall = persisted.lockedUntilWallEpoch {
+                // Cross-reboot fallback: wall clock clamped to the recorded lock duration.
+                let rawWall = targetWall - now.timeIntervalSince1970
+                if rawWall > 0 {
+                    let cap = (persisted.lockDurationSeconds ?? 60.0) > 0
+                        ? (persisted.lockDurationSeconds ?? 60.0)
+                        : 60.0
+                    persistedRemaining = min(rawWall, cap)
+                } else {
+                    persistedRemaining = 0
+                }
+            } else {
+                persistedRemaining = 0
+            }
+
+            remaining = max(remaining, persistedRemaining)
+        }
+
+        failedUnlockAttempts = effectiveAttempts
+        if remaining > 0 {
+            lockedUntilDate = now.addingTimeInterval(remaining)
+            lockedUntilUptime = uptimeNow + remaining
+            throw VaultError.rateLimited(retryAfterSeconds: remaining)
+        } else {
+            lockedUntilDate = nil
+            lockedUntilUptime = nil
+        }
+    }
+
+    private func recordFailedUnlockAttempt(for vaultID: UUID?, now: Date = Date()) {
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        let currentBoot = Self.currentBootSessionUUID()
+
+        var persistedAttempts = 0
+        if let vaultID,
+           let rawData = try? keychain.loadSecret(account: Self.lockoutStateAccount(for: vaultID)),
+           let persisted = try? Self.makeJSONDecoder().decode(PersistedLockoutState.self, from: rawData)
+        {
+            persistedAttempts = persisted.failedAttempts
+        }
+
+        failedUnlockAttempts = max(failedUnlockAttempts, persistedAttempts) + 1
+
+        var wallEpoch: TimeInterval?
+        var durationSeconds: TimeInterval?
+        var uptimeTarget: TimeInterval?
+
+        if failedUnlockAttempts >= 3 {
+            let exponent = min(failedUnlockAttempts - 2, 10)
+            let delaySeconds = min(pow(2.0, Double(exponent)), 60.0)
+            let targetDate = now.addingTimeInterval(delaySeconds)
+            let targetUptime = uptimeNow + delaySeconds
+
+            lockedUntilDate = targetDate
+            lockedUntilUptime = targetUptime
+            wallEpoch = targetDate.timeIntervalSince1970
+            durationSeconds = delaySeconds
+            uptimeTarget = targetUptime
+        } else {
+            lockedUntilDate = nil
+            lockedUntilUptime = nil
+        }
+
+        if let vaultID {
+            let state = PersistedLockoutState(
+                failedAttempts: failedUnlockAttempts,
+                lockedUntilWallEpoch: wallEpoch,
+                lockDurationSeconds: durationSeconds,
+                lockedUntilUptime: uptimeTarget,
+                bootSessionUUID: currentBoot
+            )
+            if let encoded = try? Self.makeJSONEncoder().encode(state) {
+                try? keychain.storeSecret(encoded, account: Self.lockoutStateAccount(for: vaultID))
+            }
+        }
+    }
+
+    private func clearLockoutState(for vaultID: UUID) {
+        failedUnlockAttempts = 0
+        lockedUntilDate = nil
+        lockedUntilUptime = nil
+        try? keychain.deleteSecret(account: Self.lockoutStateAccount(for: vaultID))
+    }
+
+    private static func currentBootSessionUUID() -> String? {
+        var size: Int = 0
+        guard Darwin.sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0,
+              size > 0,
+              size <= 128
+        else {
+            return nil
+        }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard Darwin.sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else {
+            return nil
+        }
+        buffer[buffer.count - 1] = 0
+        let uuidBytes = buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+        let uuidString = String(decoding: uuidBytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return uuidString.isEmpty ? nil : uuidString
+    }
+
     private func requireUnlockedSession() throws -> (vaultID: UUID, vaultDEK: SecureBytes, header: PersistedVaultHeader) {
+        if checkIdleAutoLock() {
+            throw VaultError.vaultLocked
+        }
         guard isUnlocked,
               let id = vaultID,
               let dek = vaultDEK,
@@ -918,8 +1311,8 @@ public actor EncryptedVaultStore {
                 throw VaultError.authenticationFailed
             }
 
-            // Defend against record ID spoofing even if inner JSON were somehow altered.
-            guard decodedItem.id == record.id else {
+            // Defend against record ID spoofing and duplicate record IDs.
+            guard decodedItem.id == record.id, itemsDict[decodedItem.id] == nil else {
                 throw VaultError.authenticationFailed
             }
             itemsDict[decodedItem.id] = decodedItem
@@ -980,14 +1373,56 @@ public actor EncryptedVaultStore {
         try writeVaultFileAtomically(file)
     }
 
-    // MARK: - Atomic 0600 File I/O
+    // MARK: - Hardened Atomic 0600 File I/O
 
     private func readVaultFile() throws -> EncryptedVaultFile {
-        let data: Data
-        do {
-            data = try Data(contentsOf: vaultFileURL)
-        } catch {
-            throw VaultError.storageIOFailure(detail: "Unable to read vault file: \(error.localizedDescription)")
+        let fd = Darwin.open(vaultFileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw VaultError.storageIOFailure(
+                detail: "Unable to open vault file: \(String(cString: Darwin.strerror(errno)))"
+            )
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            throw VaultError.storageIOFailure(
+                detail: "Unable to inspect vault file: \(String(cString: Darwin.strerror(errno)))"
+            )
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw VaultError.storageIOFailure(detail: "Vault path is not a regular file")
+        }
+        guard st.st_size >= 0 && st.st_size <= Int64(Self.maxVaultFileBytes) else {
+            throw VaultError.storageIOFailure(
+                detail: "Vault file exceeds maximum allowed size (\(Self.maxVaultFileBytes / (1024 * 1024)) MB)"
+            )
+        }
+
+        var data = Data()
+        data.reserveCapacity(Int(st.st_size))
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+
+        while true {
+            let bytesRead = chunk.withUnsafeMutableBytes { buf -> Int in
+                guard let base = buf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, buf.count)
+            }
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
+                throw VaultError.storageIOFailure(
+                    detail: "Unable to read vault file: \(String(cString: Darwin.strerror(errno)))"
+                )
+            }
+            if bytesRead == 0 {
+                break
+            }
+            if data.count + bytesRead > Self.maxVaultFileBytes {
+                throw VaultError.storageIOFailure(
+                    detail: "Vault file exceeds maximum allowed size (\(Self.maxVaultFileBytes / (1024 * 1024)) MB)"
+                )
+            }
+            data.append(contentsOf: chunk[0..<bytesRead])
         }
 
         do {
@@ -998,11 +1433,11 @@ public actor EncryptedVaultStore {
     }
 
     /// Writes `EncryptedVaultFile` atomically:
-    /// 1. Ensures parent directory exists (`0700`)
-    /// 2. Creates sibling temp file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0600`)
-    /// 3. Writes full JSON payload handling partial writes / `EINTR`
-    /// 4. Enforces `fchmod(fd, 0600)` and `fsync(fd)` before closing
-    /// 5. Atomically replaces destination via POSIX `rename(2)`
+    /// 1. Ensures parent directory exists and enforces `0700` permissions (rejecting symlink vault directories)
+    /// 2. Creates sibling temp file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, mode `0600`)
+    /// 3. Writes full JSON payload handling partial writes / `EINTR` and rejecting zero-progress writes
+    /// 4. Enforces `fchmod(fd, 0600)` and `fcntl(fd, F_FULLFSYNC)` (fallback `fsync`) before closing
+    /// 5. Atomically replaces destination via POSIX `rename(2)` and flushes the parent directory fd
     private func writeVaultFileAtomically(_ file: EncryptedVaultFile) throws {
         let encodedData: Data
         do {
@@ -1024,12 +1459,29 @@ public actor EncryptedVaultStore {
             )
         }
 
+        let dirFD = Darwin.open(parentDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            throw VaultError.storageIOFailure(
+                detail: "Failed to open vault directory safely: \(String(cString: Darwin.strerror(errno)))"
+            )
+        }
+        defer { _ = Darwin.close(dirFD) }
+
+        var dirStat = stat()
+        if Darwin.fstat(dirFD, &dirStat) == 0 && dirStat.st_uid == Darwin.geteuid() {
+            guard Darwin.fchmod(dirFD, mode_t(0o700)) == 0 else {
+                throw VaultError.storageIOFailure(
+                    detail: "Failed to enforce 0700 permissions on vault directory: \(String(cString: Darwin.strerror(errno)))"
+                )
+            }
+        }
+
         let tempFileName = ".\(vaultFileURL.lastPathComponent).tmp.\(UUID().uuidString)"
         let tempURL = parentDirectory.appendingPathComponent(tempFileName)
         let tempPath = tempURL.path
         let targetPath = vaultFileURL.path
 
-        let fd = Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        let fd = Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         guard fd >= 0 else {
             throw VaultError.storageIOFailure(
                 detail: "Failed to open temporary vault file: \(String(cString: Darwin.strerror(errno)))"
@@ -1068,14 +1520,21 @@ public actor EncryptedVaultStore {
                         detail: "write() failed on temporary vault file: \(String(cString: Darwin.strerror(errno)))"
                     )
                 }
+                if written == 0 {
+                    throw VaultError.storageIOFailure(
+                        detail: "write() returned zero bytes on temporary vault file"
+                    )
+                }
                 totalWritten += written
             }
         }
 
-        guard Darwin.fsync(fd) == 0 else {
-            throw VaultError.storageIOFailure(
-                detail: "fsync() failed on temporary vault file: \(String(cString: Darwin.strerror(errno)))"
-            )
+        if Darwin.fcntl(fd, F_FULLFSYNC) != 0 {
+            guard Darwin.fsync(fd) == 0 else {
+                throw VaultError.storageIOFailure(
+                    detail: "fsync() failed on temporary vault file: \(String(cString: Darwin.strerror(errno)))"
+                )
+            }
         }
 
         guard Darwin.close(fd) == 0 else {
@@ -1092,6 +1551,11 @@ public actor EncryptedVaultStore {
             )
         }
         renamed = true
+
+        // Durably flush parent directory metadata after atomic rename.
+        if Darwin.fcntl(dirFD, F_FULLFSYNC) != 0 {
+            _ = Darwin.fsync(dirFD)
+        }
     }
 
     // MARK: - Domain Separation & Keychain Accounts
@@ -1122,6 +1586,10 @@ public actor EncryptedVaultStore {
 
     private static func biometricReuseKeyAccount(for vaultID: UUID) -> String {
         "vault.\(vaultID.uuidString).biometricReuseKey"
+    }
+
+    private static func lockoutStateAccount(for vaultID: UUID) -> String {
+        "vault.\(vaultID.uuidString).lockoutState"
     }
 
     private static func makeJSONEncoder() -> JSONEncoder {

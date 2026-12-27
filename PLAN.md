@@ -1,7 +1,7 @@
-# MacSweep — Phase 0 Implementation Plan & Safety Architecture
+# MacSweep — Archival Phase 0 Baseline & Foundational Safety Architecture
 
-> [!IMPORTANT]
-> **Phase 0 Gate (Plan Only):** No application code, project files, `/Applications` installs, or writes to `~/` have been made. Implementation starts at **Phase 1** only after you review and approve this plan and confirm the open questions at the end.
+> [!NOTE]
+> **Archival Baseline (Superseded by MacSweep v4.3):** This document preserves the original Phase 0 safety architecture and threat model that guided MacSweep's design. Implementation is complete and has evolved to **v4.3** across `SafetyCore`, `ScannerCore`, `VaultCore`, and `SafeCleanApp` — adding the encrypted Password Vault & Watchtower (with opt-in HIBP k-Anonymity breach checks), Security & Persistence Auditor, Space Lens, Duplicates/Similar Photos with Keep-One Guardrails, and Opt-In External Drives. See [README.md](README.md) for current v4.3 capabilities and [MANUAL_VERIFICATION_CHECKLIST.md](MANUAL_VERIFICATION_CHECKLIST.md) for the current QA checklist.
 
 ---
 
@@ -370,7 +370,7 @@ MacSweep/
 
 | Phase | Scope | Exit Gate / Artifact |
 | :--- | :--- | :--- |
-| **Phase 0 (Current)** | Plan only (`PLAN.md`), toolchain probe, open questions | User approves `PLAN.md` and answers ambiguities |
+| **Phase 0 (Archival Baseline)** | Plan only (`PLAN.md`), toolchain probe, open questions | Completed — superseded by v4.3 implementation |
 | **Phase 1** | Scaffold SwiftPM project, implement `SafetyCore`, `ScannerCore`, and `SyntheticFixtureBuilder` (zero `~/` writes) | Clean `swift build` with Swift 6 strict concurrency; diff summary + commands run |
 | **Phase 2** | Implement full automated test suite in `SafetyCoreTests` and `ScannerCoreTests`; run `swift test` covering every threat T1–T12 | 100% passing `swift test` output artifact covering symlink escapes, blocklist, dry-run zero-mutation, Trash + undo, TOCTOU, missing/interrupted, and permission-denied |
 | **Phase 3** | Build `SafeCleanApp` SwiftUI shell (Dashboard, Scan Results w/ checkboxes & badges, Dry-Run Preview diff, Activity/Undo Log) wired to `SafetyCore` + `ScannerCore` | Clean `swift build` + `swift test` regression green; diff summary |
@@ -378,7 +378,10 @@ MacSweep/
 
 ---
 
-## 8. Phase 0 Deliverable Summary
+## 8. Phase 0 Historical Deliverable Summary
+
+> [!NOTE]
+> The snapshot below records the initial Phase 0 planning gate prior to Phase 1 scaffolding and is retained for historical traceability. For the current v4.3 implementation (`SafetyCore`, `ScannerCore`, `VaultCore`, `SafeCleanApp`), see [README.md](README.md).
 
 ### Exact Commands Run (Read-Only)
 1. `sw_vers; swift --version; xcode-select -p; xcodebuild -version`

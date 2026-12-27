@@ -4,17 +4,8 @@ import Foundation
 
 // Generates a crisp native macOS squircle AppIcon.icns for MacSweep using CoreGraphics + iconutil.
 
-let args = CommandLine.arguments
-let outputICNS = args.count > 1 ? args[1] : "Config/AppIcon.icns"
-
-let fm = FileManager.default
-let tempDir = fm.temporaryDirectory.appendingPathComponent("MacSweepIcon-\(UUID().uuidString)")
-let iconsetDir = tempDir.appendingPathComponent("AppIcon.iconset")
-try fm.createDirectory(at: iconsetDir, withIntermediateDirectories: true)
-defer { try? fm.removeItem(at: tempDir) }
-
 func renderIcon(pixelSize: Int) -> Data? {
-    let rep = NSBitmapImageRep(
+    guard let rep = NSBitmapImageRep(
         bitmapDataPlanes: nil,
         pixelsWide: pixelSize,
         pixelsHigh: pixelSize,
@@ -25,11 +16,14 @@ func renderIcon(pixelSize: Int) -> Data? {
         colorSpaceName: .deviceRGB,
         bytesPerRow: 0,
         bitsPerPixel: 0
-    )!
+    ) else {
+        return nil
+    }
     rep.size = NSSize(width: pixelSize, height: pixelSize)
 
-    NSGraphicsContext.saveGraphicsState()
     guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
     NSGraphicsContext.current = ctx
     let cg = ctx.cgContext
     let s = CGFloat(pixelSize)
@@ -157,39 +151,58 @@ func renderIcon(pixelSize: Int) -> Data? {
     drawSparkle(center: CGPoint(x: s * 0.74, y: s * 0.76), radius: s * 0.075)
     drawSparkle(center: CGPoint(x: s * 0.26, y: s * 0.28), radius: s * 0.045)
 
-    NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])
 }
 
-let specs: [(String, Int)] = [
-    ("icon_16x16.png", 16),
-    ("icon_16x16@2x.png", 32),
-    ("icon_32x32.png", 32),
-    ("icon_32x32@2x.png", 64),
-    ("icon_128x128.png", 128),
-    ("icon_128x128@2x.png", 256),
-    ("icon_256x256.png", 256),
-    ("icon_256x256@2x.png", 512),
-    ("icon_512x512.png", 512),
-    ("icon_512x512@2x.png", 1024),
-]
+func run() -> Int32 {
+    let args = CommandLine.arguments
+    let outputICNS = args.count > 1 ? args[1] : "Config/AppIcon.icns"
 
-for (filename, size) in specs {
-    guard let png = renderIcon(pixelSize: size) else {
-        fputs("Failed rendering icon size \(size)\n", stderr)
-        exit(1)
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appendingPathComponent("MacSweepIcon-\(UUID().uuidString)")
+    let iconsetDir = tempDir.appendingPathComponent("AppIcon.iconset")
+    defer { try? fm.removeItem(at: tempDir) }
+
+    do {
+        try fm.createDirectory(at: iconsetDir, withIntermediateDirectories: true)
+
+        let specs: [(String, Int)] = [
+            ("icon_16x16.png", 16),
+            ("icon_16x16@2x.png", 32),
+            ("icon_32x32.png", 32),
+            ("icon_32x32@2x.png", 64),
+            ("icon_128x128.png", 128),
+            ("icon_128x128@2x.png", 256),
+            ("icon_256x256.png", 256),
+            ("icon_256x256@2x.png", 512),
+            ("icon_512x512.png", 512),
+            ("icon_512x512@2x.png", 1024),
+        ]
+
+        for (filename, size) in specs {
+            guard let png = renderIcon(pixelSize: size) else {
+                fputs("Failed rendering icon size \(size)\n", stderr)
+                return 1
+            }
+            try png.write(to: iconsetDir.appendingPathComponent(filename))
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
+        proc.arguments = ["-c", "icns", iconsetDir.path, "-o", outputICNS]
+        try proc.run()
+        proc.waitUntilExit()
+
+        if proc.terminationStatus != 0 {
+            fputs("iconutil failed with exit code \(proc.terminationStatus)\n", stderr)
+            return proc.terminationStatus
+        }
+        print("Generated \(outputICNS)")
+        return 0
+    } catch {
+        fputs("Icon generation failed: \(error.localizedDescription)\n", stderr)
+        return 1
     }
-    try png.write(to: iconsetDir.appendingPathComponent(filename))
 }
 
-let proc = Process()
-proc.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
-proc.arguments = ["-c", "icns", iconsetDir.path, "-o", outputICNS]
-try proc.run()
-proc.waitUntilExit()
-
-if proc.terminationStatus != 0 {
-    fputs("iconutil failed with exit code \(proc.terminationStatus)\n", stderr)
-    exit(proc.terminationStatus)
-}
-print("Generated \(outputICNS)")
+exit(run())

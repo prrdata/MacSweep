@@ -35,7 +35,7 @@ struct HeavyStorageView: View {
             headerBar
             Divider()
 
-            if viewModel.snapshot == nil {
+            if !viewModel.scannedSections.contains(.heavyStorage) {
                 ContentUnavailableView {
                     Label("Heavy Storage", systemImage: "externaldrive.badge.timemachine")
                 } description: {
@@ -143,7 +143,7 @@ struct HeavyStorageView: View {
                     Button("Clear") {
                         viewModel.clearSelection()
                     }
-                    .disabled(viewModel.selectedItemIDs.isEmpty)
+                    .disabled(viewModel.selectedItems.isEmpty)
                 }
             }
         }

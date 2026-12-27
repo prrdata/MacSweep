@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Summary of an explicit user-selected password CSV import operation.
@@ -26,10 +27,16 @@ public struct CSVImportReport: Sendable, Equatable {
 /// Security invariant: This importer ONLY reads explicit CSV data or user-chosen CSV file URLs.
 /// It NEVER accesses browser SQLite databases (such as Chrome's `Login Data`) or system Keychains.
 public enum PasswordCSVImporter {
-    private static let maxImportFileBytes = 50 * 1024 * 1024 // 50 MB safety cap
+    private static let maxImportFileBytes = 20 * 1024 * 1024 // 20 MB hard cap
+    private static let maxRowCount = 50_000
+    private static let maxColumnsPerRow = 64
+    private static let maxFieldBytes = 64 * 1024 // 64 KB per field
+    private static let maxWarnings = 500
     private static let sqliteMagicHeader = Data("SQLite format 3\0".utf8)
 
-    /// Imports credentials from an explicit user-selected CSV file URL.
+    /// Imports credentials from an explicit user-selected CSV file URL using safe non-mmap
+    /// POSIX file I/O (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `S_IFREG`, bounded read)
+    /// and zeroizes the raw plaintext CSV byte buffer via `memset_s` immediately after parsing.
     public static func importFile(
         at url: URL,
         format: ImportSourceFormat = .autoDetect
@@ -38,31 +45,72 @@ public enum PasswordCSVImporter {
             throw VaultError.invalidImportFormat(detail: "Import URL must be a local file path")
         }
 
-        let resourceValues: URLResourceValues
-        do {
-            resourceValues = try url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
-        } catch {
-            throw VaultError.storageIOFailure(detail: "Unable to inspect selected CSV file: \(error.localizedDescription)")
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            let err = errno
+            if err == ELOOP {
+                throw VaultError.invalidImportFormat(detail: "Symbolic links are not permitted for CSV import")
+            }
+            if err == EISDIR {
+                throw VaultError.invalidImportFormat(detail: "Selected path is not a regular CSV file")
+            }
+            throw VaultError.storageIOFailure(
+                detail: "Unable to open selected CSV file: \(String(cString: Darwin.strerror(err)))"
+            )
         }
+        defer { _ = Darwin.close(fd) }
 
-        if resourceValues.isDirectory == true || resourceValues.isRegularFile == false {
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            throw VaultError.storageIOFailure(
+                detail: "Unable to inspect selected CSV file: \(String(cString: Darwin.strerror(errno)))"
+            )
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
             throw VaultError.invalidImportFormat(detail: "Selected path is not a regular CSV file")
         }
-
-        if let fileSize = resourceValues.fileSize, fileSize > maxImportFileBytes {
+        guard st.st_size >= 0 && st.st_size <= Int64(maxImportFileBytes) else {
             throw VaultError.invalidImportFormat(
                 detail: "CSV file exceeds maximum supported size (\(maxImportFileBytes / (1024 * 1024)) MB)"
             )
         }
 
-        let data: Data
-        do {
-            data = try Data(contentsOf: url, options: [.mappedIfSafe])
-        } catch {
-            throw VaultError.storageIOFailure(detail: "Unable to read selected CSV file: \(error.localizedDescription)")
+        var rawData = Data()
+        rawData.reserveCapacity(Int(st.st_size))
+        defer { zeroize(&rawData) }
+
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        defer {
+            chunk.withUnsafeMutableBytes { buf in
+                if let base = buf.baseAddress, buf.count > 0 {
+                    _ = Darwin.memset_s(base, buf.count, 0, buf.count)
+                }
+            }
         }
 
-        return try parse(csvData: data, format: format)
+        while true {
+            let bytesRead = chunk.withUnsafeMutableBytes { buf -> Int in
+                guard let base = buf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, buf.count)
+            }
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
+                throw VaultError.storageIOFailure(
+                    detail: "Unable to read selected CSV file: \(String(cString: Darwin.strerror(errno)))"
+                )
+            }
+            if bytesRead == 0 {
+                break
+            }
+            if rawData.count + bytesRead > maxImportFileBytes {
+                throw VaultError.invalidImportFormat(
+                    detail: "CSV file exceeds maximum supported size (\(maxImportFileBytes / (1024 * 1024)) MB)"
+                )
+            }
+            rawData.append(contentsOf: chunk[0..<bytesRead])
+        }
+
+        return try parse(csvData: rawData, format: format)
     }
 
     /// Parses raw CSV bytes into normalized, deduplicated `VaultItem` entries.
@@ -72,6 +120,11 @@ public enum PasswordCSVImporter {
     ) throws -> CSVImportReport {
         guard !csvData.isEmpty else {
             throw VaultError.invalidImportFormat(detail: "CSV data is empty")
+        }
+        guard csvData.count <= maxImportFileBytes else {
+            throw VaultError.invalidImportFormat(
+                detail: "CSV file exceeds maximum supported size (\(maxImportFileBytes / (1024 * 1024)) MB)"
+            )
         }
 
         if csvData.starts(with: sqliteMagicHeader) {
@@ -92,8 +145,10 @@ public enum PasswordCSVImporter {
             throw VaultError.invalidImportFormat(detail: "CSV header row is missing")
         }
 
+        let expectedColumnCount = rawHeaderRow.count
         let trimmedHeaders = rawHeaderRow.map {
-            stripUTF8BOM($0).trimmingCharacters(in: .whitespacesAndNewlines)
+            sanitizeMetadataField(stripUTF8BOM($0), allowNewlines: false)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let normalizedHeaders = trimmedHeaders.map { $0.lowercased() }
 
@@ -109,6 +164,15 @@ public enum PasswordCSVImporter {
         )
 
         var warnings: [String] = []
+        var omittedWarningCount = 0
+        func appendWarning(_ message: String) {
+            if warnings.count < maxWarnings {
+                warnings.append(message)
+            } else {
+                omittedWarningCount += 1
+            }
+        }
+
         var skippedRowCount = 0
         var items: [VaultItem] = []
         var dedupIndexByKey: [DeduplicationKey: Int] = [:]
@@ -124,44 +188,63 @@ public enum PasswordCSVImporter {
                 continue
             }
 
+            if row.count != expectedColumnCount {
+                appendWarning(
+                    "Row \(humanRowNumber): Column count mismatch (expected \(expectedColumnCount), found \(row.count))"
+                )
+            }
+
             // Bitwarden exports include cards, notes, and identities alongside logins.
             if detectedFormat == .bitwarden, let typeIndex = columnMap.typeIndex {
-                let rawType = value(at: typeIndex, in: row)
+                let rawType = sanitizeMetadataField(value(at: typeIndex, in: row), allowNewlines: false)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
                 if !rawType.isEmpty && rawType != "login" {
                     skippedRowCount += 1
-                    warnings.append("Row \(humanRowNumber): Skipped non-login Bitwarden item (type: \(rawType))")
+                    appendWarning("Row \(humanRowNumber): Skipped non-login Bitwarden item (type: \(rawType))")
                     continue
                 }
             }
 
-            // Preserve password bytes verbatim (never trim leading/trailing spaces).
+            // Preserve password bytes verbatim (never trim leading/trailing spaces or strip characters).
             let password = value(at: columnMap.passwordIndex, in: row)
             if password.isEmpty {
                 skippedRowCount += 1
-                warnings.append("Row \(humanRowNumber): Skipped row with empty password")
+                appendWarning("Row \(humanRowNumber): Skipped row with empty password")
                 continue
             }
 
-            let rawURL = columnMap.urlIndex.map { value(at: $0, in: row) } ?? ""
-            let cleanedURL = extractPrimaryURL(from: rawURL)
+            let rawURL = sanitizeMetadataField(
+                columnMap.urlIndex.map { value(at: $0, in: row) } ?? "",
+                allowNewlines: true
+            )
+            let cleanedURL = sanitizeMetadataField(extractPrimaryURL(from: rawURL), allowNewlines: false)
             let extraURLNotes = extractExtraURLsNote(from: rawURL, primary: cleanedURL)
+                .map { sanitizeMetadataField($0, allowNewlines: false) }
 
-            let username = (columnMap.usernameIndex.map { value(at: $0, in: row) } ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let username = sanitizeMetadataField(
+                columnMap.usernameIndex.map { value(at: $0, in: row) } ?? "",
+                allowNewlines: false
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
 
-            var notes = columnMap.notesIndex.map { value(at: $0, in: row) } ?? ""
+            var notes = sanitizeMetadataField(
+                columnMap.notesIndex.map { value(at: $0, in: row) } ?? "",
+                allowNewlines: true
+            )
             if let extraURLNotes {
                 notes = mergeNotes(existing: notes, incoming: extraURLNotes)
             }
 
-            let rawOTP = (columnMap.otpIndex.map { value(at: $0, in: row) } ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawOTP = sanitizeMetadataField(
+                columnMap.otpIndex.map { value(at: $0, in: row) } ?? "",
+                allowNewlines: false
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
             let otpAuthURI: String? = rawOTP.isEmpty ? nil : rawOTP
 
-            let rawTitle = (columnMap.titleIndex.map { value(at: $0, in: row) } ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTitle = sanitizeMetadataField(
+                columnMap.titleIndex.map { value(at: $0, in: row) } ?? "",
+                allowNewlines: false
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
 
             let tempItem = VaultItem(
                 title: rawTitle,
@@ -226,10 +309,19 @@ public enum PasswordCSVImporter {
                 items[existingIndex] = existing
                 skippedRowCount += 1
                 let safeLabel = item.normalizedDomain ?? item.title
-                warnings.append("Row \(humanRowNumber): Deduplicated duplicate credential for \(safeLabel)")
+                appendWarning("Row \(humanRowNumber): Deduplicated duplicate credential for \(safeLabel)")
             } else {
                 dedupIndexByKey[dedupKey] = items.count
                 items.append(item)
+            }
+        }
+
+        if omittedWarningCount > 0 {
+            let notice = "Additional warnings truncated (\(omittedWarningCount + 1) omitted; limit \(maxWarnings))"
+            if warnings.count >= maxWarnings {
+                warnings[maxWarnings - 1] = notice
+            } else {
+                warnings.append("Additional warnings truncated (\(omittedWarningCount) omitted; limit \(maxWarnings))")
             }
         }
 
@@ -415,73 +507,103 @@ public enum PasswordCSVImporter {
         return string
     }
 
-    /// Strict RFC-4180 parser operating on Unicode scalars so CRLF pairs are handled
-    /// unambiguously, supporting quoted fields, embedded commas, escaped quotes (`""`),
-    /// and embedded newlines inside quotes.
+    /// Strict streaming RFC-4180 parser iterating directly over `text.unicodeScalars` by index
+    /// (zero giant scalar-array allocation), enforcing hard caps on rows (50,000), columns/row (64),
+    /// and field byte length (64 KB), while supporting quoted fields, embedded commas, escaped quotes
+    /// (`""`), and embedded newlines inside quotes.
     private static func parseRFC4180Rows(_ text: String) throws -> [[String]] {
-        let scalars = Array(text.unicodeScalars)
+        let scalars = text.unicodeScalars
+        let end = scalars.endIndex
         var rows: [[String]] = []
         var currentRow: [String] = []
         var currentField = String.UnicodeScalarView()
+        var currentFieldUTF8Bytes = 0
 
-        var index = 0
+        func appendScalarToField(_ scalar: UnicodeScalar) throws {
+            currentFieldUTF8Bytes += scalar.utf8.count
+            guard currentFieldUTF8Bytes <= maxFieldBytes else {
+                throw VaultError.invalidImportFormat(
+                    detail: "CSV field exceeds maximum allowed size (\(maxFieldBytes / 1024) KB)"
+                )
+            }
+            currentField.append(scalar)
+        }
+
+        func commitField() throws {
+            guard currentRow.count < maxColumnsPerRow else {
+                throw VaultError.invalidImportFormat(
+                    detail: "CSV row exceeds maximum allowed column count (\(maxColumnsPerRow))"
+                )
+            }
+            currentRow.append(String(currentField))
+            currentField = String.UnicodeScalarView()
+            currentFieldUTF8Bytes = 0
+        }
+
+        func commitRow() throws {
+            guard rows.count < maxRowCount else {
+                throw VaultError.invalidImportFormat(
+                    detail: "CSV exceeds maximum allowed row count (\(maxRowCount))"
+                )
+            }
+            rows.append(currentRow)
+            currentRow = []
+        }
+
+        var index = scalars.startIndex
         var inQuotes = false
         var atFieldStart = true
         var justClosedQuote = false
 
-        while index < scalars.count {
+        while index < end {
             let scalar = scalars[index]
+            let nextIndex = scalars.index(after: index)
 
             if inQuotes {
                 if scalar == "\"" {
-                    if index + 1 < scalars.count && scalars[index + 1] == "\"" {
+                    if nextIndex < end && scalars[nextIndex] == "\"" {
                         // Escaped double quote inside quoted field.
-                        currentField.append("\"")
-                        index += 2
+                        try appendScalarToField("\"")
+                        index = scalars.index(after: nextIndex)
                     } else {
                         // Closing quote.
                         inQuotes = false
                         justClosedQuote = true
-                        index += 1
+                        index = nextIndex
                     }
                 } else {
-                    currentField.append(scalar)
-                    index += 1
+                    try appendScalarToField(scalar)
+                    index = nextIndex
                 }
             } else {
                 if justClosedQuote {
                     if scalar == "," {
-                        currentRow.append(String(currentField))
-                        currentField = String.UnicodeScalarView()
+                        try commitField()
                         atFieldStart = true
                         justClosedQuote = false
-                        index += 1
+                        index = nextIndex
                         continue
                     } else if scalar == "\r" {
-                        currentRow.append(String(currentField))
-                        rows.append(currentRow)
-                        currentRow = []
-                        currentField = String.UnicodeScalarView()
+                        try commitField()
+                        try commitRow()
                         atFieldStart = true
                         justClosedQuote = false
-                        if index + 1 < scalars.count && scalars[index + 1] == "\n" {
-                            index += 2
+                        if nextIndex < end && scalars[nextIndex] == "\n" {
+                            index = scalars.index(after: nextIndex)
                         } else {
-                            index += 1
+                            index = nextIndex
                         }
                         continue
                     } else if scalar == "\n" {
-                        currentRow.append(String(currentField))
-                        rows.append(currentRow)
-                        currentRow = []
-                        currentField = String.UnicodeScalarView()
+                        try commitField()
+                        try commitRow()
                         atFieldStart = true
                         justClosedQuote = false
-                        index += 1
+                        index = nextIndex
                         continue
                     } else if scalar == " " || scalar == "\t" {
                         // Tolerate stray horizontal whitespace between closing quote and delimiter.
-                        index += 1
+                        index = nextIndex
                         continue
                     } else {
                         throw VaultError.invalidImportFormat(
@@ -493,34 +615,29 @@ public enum PasswordCSVImporter {
                 if atFieldStart && scalar == "\"" {
                     inQuotes = true
                     atFieldStart = false
-                    index += 1
+                    index = nextIndex
                 } else if scalar == "," {
-                    currentRow.append(String(currentField))
-                    currentField = String.UnicodeScalarView()
+                    try commitField()
                     atFieldStart = true
-                    index += 1
+                    index = nextIndex
                 } else if scalar == "\r" {
-                    currentRow.append(String(currentField))
-                    rows.append(currentRow)
-                    currentRow = []
-                    currentField = String.UnicodeScalarView()
+                    try commitField()
+                    try commitRow()
                     atFieldStart = true
-                    if index + 1 < scalars.count && scalars[index + 1] == "\n" {
-                        index += 2
+                    if nextIndex < end && scalars[nextIndex] == "\n" {
+                        index = scalars.index(after: nextIndex)
                     } else {
-                        index += 1
+                        index = nextIndex
                     }
                 } else if scalar == "\n" {
-                    currentRow.append(String(currentField))
-                    rows.append(currentRow)
-                    currentRow = []
-                    currentField = String.UnicodeScalarView()
+                    try commitField()
+                    try commitRow()
                     atFieldStart = true
-                    index += 1
+                    index = nextIndex
                 } else {
-                    currentField.append(scalar)
+                    try appendScalarToField(scalar)
                     atFieldStart = false
-                    index += 1
+                    index = nextIndex
                 }
             }
         }
@@ -530,14 +647,54 @@ public enum PasswordCSVImporter {
         }
 
         if !currentField.isEmpty || !currentRow.isEmpty || !atFieldStart {
-            currentRow.append(String(currentField))
-            rows.append(currentRow)
+            try commitField()
+            try commitRow()
         }
 
         return rows
     }
 
-    // MARK: - Field Helpers
+    // MARK: - Field Helpers & Sanitization
+
+    /// Strips NUL, C0/C1 control characters, DEL, and Unicode BiDi override/isolate control scalars
+    /// from display/metadata fields while leaving passwords untouched elsewhere.
+    private static func sanitizeMetadataField(_ value: String, allowNewlines: Bool) -> String {
+        guard !value.isEmpty else { return value }
+        var cleaned = String.UnicodeScalarView()
+        cleaned.reserveCapacity(value.unicodeScalars.count)
+        for scalar in value.unicodeScalars {
+            let v = scalar.value
+            if v == 0x00 || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+                continue
+            }
+            if v < 0x20 {
+                if allowNewlines && (v == 0x0A || v == 0x0D || v == 0x09) {
+                    cleaned.append(scalar)
+                }
+                continue
+            }
+            // Strip Unicode BiDi control characters (ALM, LRM, RLM, LRE..RLO, LRI..PDI).
+            if v == 0x061C
+                || v == 0x200E
+                || v == 0x200F
+                || (v >= 0x202A && v <= 0x202E)
+                || (v >= 0x2066 && v <= 0x2069)
+            {
+                continue
+            }
+            cleaned.append(scalar)
+        }
+        return String(cleaned)
+    }
+
+    private static func zeroize(_ data: inout Data) {
+        guard !data.isEmpty else { return }
+        data.withUnsafeMutableBytes { buf in
+            if let base = buf.baseAddress, buf.count > 0 {
+                _ = Darwin.memset_s(base, buf.count, 0, buf.count)
+            }
+        }
+    }
 
     private static func value(at index: Int, in row: [String]) -> String {
         guard index >= 0 && index < row.count else { return "" }

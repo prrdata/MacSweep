@@ -54,6 +54,9 @@ public enum VaultCryptoEngine {
     private static let gcmNonceLength = 12
     private static let gcmTagLength = 16
     private static let minimumRSAKeySizeBits = 2048
+    private static let maximumRSAKeySizeBits = 8192
+    private static let maxPEMByteLength = 65_536 // 64 KB cap
+    private static let maxPBKDF2Iterations: UInt32 = 5_000_000
 
     // MARK: - Randomness & Secret Key
 
@@ -152,15 +155,32 @@ public enum VaultCryptoEngine {
         guard !normalizedSecret.isEmpty else {
             throw VaultError.cryptoFailure(detail: "Secret Key must not be empty")
         }
+        // Validate normalized Secret Key contains strictly ASCII Base32/prefix alphanumerics (never ':').
+        guard normalizedSecret.utf8.allSatisfy({ byte in
+            (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x30 && byte <= 0x39)
+        }) else {
+            throw VaultError.cryptoFailure(detail: "Secret Key contains invalid characters")
+        }
         guard salt.count >= 16 else {
             throw VaultError.cryptoFailure(detail: "Salt must be at least 16 bytes (32 bytes / 256-bit recommended)")
         }
-        guard iterations >= 1 else {
-            throw VaultError.cryptoFailure(detail: "PBKDF2 iteration count must be >= 1")
+        guard iterations >= 1 && iterations <= maxPBKDF2Iterations else {
+            throw VaultError.cryptoFailure(detail: "PBKDF2 iteration count must be between 1 and \(maxPBKDF2Iterations)")
         }
 
+        // Construct combined 2SKD PBKDF2 input directly in a zeroizable `[UInt8]` buffer
+        // via UTF-8 byte appends (avoiding un-zeroizable Swift String interpolation copies).
+        let domainPrefix: [UInt8] = Array("MacSweep-2SKD-v1:".utf8)
         let normalizedPassword = masterPassword.precomposedStringWithCanonicalMapping
-        var combinedInput = Array("MacSweep-2SKD-v1:\(normalizedSecret):\(normalizedPassword)".utf8)
+        let secretUTF8 = normalizedSecret.utf8
+        let passwordUTF8 = normalizedPassword.utf8
+
+        var combinedInput: [UInt8] = []
+        combinedInput.reserveCapacity(domainPrefix.count + secretUTF8.count + 1 + passwordUTF8.count)
+        combinedInput.append(contentsOf: domainPrefix)
+        combinedInput.append(contentsOf: secretUTF8)
+        combinedInput.append(0x3A) // ':'
+        combinedInput.append(contentsOf: passwordUTF8)
         defer {
             combinedInput.withUnsafeMutableBytes { buf in
                 if let base = buf.baseAddress, buf.count > 0 {
@@ -301,18 +321,19 @@ public enum VaultCryptoEngine {
 
     // MARK: - Constant-Time Comparison & Blinded HMAC
 
-    /// Constant-time byte comparison that never short-circuits on content differences.
+    /// Constant-time byte comparison backed by `Darwin.timingsafe_bcmp`
+    /// that never short-circuits on content differences.
     public static func constantTimeEqual(_ a: Data, _ b: Data) -> Bool {
         guard a.count == b.count else { return false }
-        var diff: UInt8 = 0
-        a.withUnsafeBytes { aBuf in
+        guard !a.isEmpty else { return true }
+        return a.withUnsafeBytes { aBuf in
             b.withUnsafeBytes { bBuf in
-                for index in 0..<a.count {
-                    diff |= aBuf[index] ^ bBuf[index]
+                guard let aBase = aBuf.baseAddress, let bBase = bBuf.baseAddress else {
+                    return false
                 }
+                return Darwin.timingsafe_bcmp(aBase, bBase, a.count) == 0
             }
         }
-        return diff == 0
     }
 
     /// Computes a domain-separated blinded `HMAC-SHA256` hex digest using a 32-byte `SecureBytes` key.
@@ -356,11 +377,14 @@ public enum VaultCryptoEngine {
     }
 
     /// Generates an ephemeral, non-permanent RSA keypair via Apple `Security.framework`.
-    /// Defaults to 4096-bit RSA; rejects key sizes below 2048 bits.
+    /// Defaults to 4096-bit RSA; enforces key sizes within `2048...8192` bits (multiples of 1024).
     public static func generateRSAKeyPair(keySizeBits: Int = 4096) throws -> RSAKeyPair {
-        guard keySizeBits >= minimumRSAKeySizeBits, keySizeBits % 1024 == 0 else {
+        guard keySizeBits >= minimumRSAKeySizeBits,
+              keySizeBits <= maximumRSAKeySizeBits,
+              keySizeBits % 1024 == 0
+        else {
             throw VaultError.rsaKeyGenerationFailed(
-                detail: "Unsupported RSA key size: \(keySizeBits) bits (must be >= 2048 and a multiple of 1024)"
+                detail: "Unsupported RSA key size: \(keySizeBits) bits (must be within \(minimumRSAKeySizeBits)...\(maximumRSAKeySizeBits) and a multiple of 1024)"
             )
         }
 
@@ -423,16 +447,26 @@ public enum VaultCryptoEngine {
         }
 
         let actualKeySizeBits = SecKeyGetBlockSize(publicKey) * 8
-        guard actualKeySizeBits >= minimumRSAKeySizeBits else {
+        guard actualKeySizeBits >= minimumRSAKeySizeBits, actualKeySizeBits <= maximumRSAKeySizeBits else {
             throw VaultError.rsaEncryptionFailed(
-                detail: "RSA public key size \(actualKeySizeBits) bits is below minimum \(minimumRSAKeySizeBits) bits"
+                detail: "RSA public key size \(actualKeySizeBits) bits is outside supported bounds (\(minimumRSAKeySizeBits)...\(maximumRSAKeySizeBits) bits)"
+            )
+        }
+        guard keySizeBits >= minimumRSAKeySizeBits, keySizeBits <= maximumRSAKeySizeBits else {
+            throw VaultError.rsaEncryptionFailed(
+                detail: "Requested RSA key size \(keySizeBits) bits is outside supported bounds (\(minimumRSAKeySizeBits)...\(maximumRSAKeySizeBits) bits)"
+            )
+        }
+        guard actualKeySizeBits >= keySizeBits else {
+            throw VaultError.rsaEncryptionFailed(
+                detail: "RSA public key size (\(actualKeySizeBits) bits) is smaller than requested \(keySizeBits) bits — refusing silent downgrade"
             )
         }
         guard SecKeyIsAlgorithmSupported(publicKey, .encrypt, .rsaEncryptionOAEPSHA256) else {
             throw VaultError.rsaEncryptionFailed(detail: "Public key does not support RSA-OAEP-SHA256 encryption")
         }
 
-        let effectiveKeySizeBits = actualKeySizeBits == keySizeBits ? keySizeBits : actualKeySizeBits
+        let effectiveKeySizeBits = actualKeySizeBits
         let publicKeyDER = try exportKeyDER(publicKey, isPrivate: false)
         let fingerprint = hexEncode(SHA256.hash(data: publicKeyDER))
 
@@ -508,54 +542,71 @@ public enum VaultCryptoEngine {
         guard envelope.version == 1 else {
             throw VaultError.unsupportedVaultVersion(envelope.version)
         }
+
+        let blockSizeBytes = SecKeyGetBlockSize(privateKey)
+        let actualKeySizeBits = blockSizeBytes * 8
+        guard actualKeySizeBits >= minimumRSAKeySizeBits, actualKeySizeBits <= maximumRSAKeySizeBits else {
+            throw VaultError.rsaDecryptionFailed(
+                detail: "RSA private key size \(actualKeySizeBits) bits is outside supported bounds (\(minimumRSAKeySizeBits)...\(maximumRSAKeySizeBits) bits)"
+            )
+        }
+        guard envelope.keySizeBits >= minimumRSAKeySizeBits,
+              envelope.keySizeBits <= maximumRSAKeySizeBits,
+              envelope.keySizeBits == actualKeySizeBits
+        else {
+            throw VaultError.authenticationFailed
+        }
+
         guard SecKeyIsAlgorithmSupported(privateKey, .decrypt, .rsaEncryptionOAEPSHA256) else {
             throw VaultError.rsaDecryptionFailed(detail: "Private key does not support RSA-OAEP-SHA256 decryption")
         }
-        guard let wrappedKeyData = Data(base64Encoded: envelope.rsaWrappedKeyBase64), !wrappedKeyData.isEmpty else {
-            throw VaultError.rsaDecryptionFailed(detail: "Invalid base64 encoding in RSA-wrapped key")
+        guard let wrappedKeyData = Data(base64Encoded: envelope.rsaWrappedKeyBase64),
+              wrappedKeyData.count == blockSizeBytes
+        else {
+            throw VaultError.rsaDecryptionFailed(
+                detail: "Invalid base64 encoding or ciphertext block length in RSA-wrapped key"
+            )
+        }
+
+        // Fail-closed public key fingerprint verification BEFORE invoking RSA private key decryption.
+        guard let derivedPublicKey = SecKeyCopyPublicKey(privateKey),
+              let publicDER = try? exportKeyDER(derivedPublicKey, isPrivate: false)
+        else {
+            throw VaultError.authenticationFailed
+        }
+        let actualFingerprint = hexEncode(SHA256.hash(data: publicDER))
+        guard constantTimeEqual(
+            Data(actualFingerprint.utf8),
+            Data(envelope.publicKeyFingerprintSHA256.lowercased().utf8)
+        ) else {
+            throw VaultError.authenticationFailed
         }
 
         var cfError: Unmanaged<CFError>?
-        guard var decryptedDEKData = SecKeyCreateDecryptedData(
+        guard let decryptedCFData = SecKeyCreateDecryptedData(
             privateKey,
             .rsaEncryptionOAEPSHA256,
             wrappedKeyData as CFData,
             &cfError
-        ) as Data? else {
+        ) else {
             let detail = cfError?.takeRetainedValue().localizedDescription ?? "RSA-OAEP-SHA256 decryption failed"
             throw VaultError.rsaDecryptionFailed(detail: detail)
         }
-        defer {
-            decryptedDEKData.withUnsafeMutableBytes { buf in
-                if let base = buf.baseAddress, buf.count > 0 {
-                    _ = Darwin.memset_s(base, buf.count, 0, buf.count)
-                }
-            }
-        }
 
-        guard decryptedDEKData.count == aesKeyLength else {
+        let decryptedLength = CFDataGetLength(decryptedCFData)
+        guard decryptedLength == aesKeyLength,
+              let bytePtr = CFDataGetBytePtr(decryptedCFData)
+        else {
             throw VaultError.rsaDecryptionFailed(
-                detail: "Unwrapped vault DEK length invalid (\(decryptedDEKData.count) bytes; expected \(aesKeyLength))"
+                detail: "Unwrapped vault DEK length invalid (\(decryptedLength) bytes; expected \(aesKeyLength))"
             )
         }
 
-        let vaultDEK = SecureBytes(data: decryptedDEKData)
+        let vaultDEK = SecureBytes(unsafeBytes: UnsafeRawBufferPointer(start: bytePtr, count: decryptedLength))
         var succeeded = false
         defer {
             if !succeeded {
                 vaultDEK.wipe()
-            }
-        }
-
-        // Verify public key fingerprint matches the supplied private key (when derivable).
-        if let derivedPublicKey = SecKeyCopyPublicKey(privateKey),
-           let publicDER = try? exportKeyDER(derivedPublicKey, isPrivate: false) {
-            let actualFingerprint = hexEncode(SHA256.hash(data: publicDER))
-            guard constantTimeEqual(
-                Data(actualFingerprint.utf8),
-                Data(envelope.publicKeyFingerprintSHA256.lowercased().utf8)
-            ) else {
-                throw VaultError.authenticationFailed
             }
         }
 
@@ -593,7 +644,7 @@ public enum VaultCryptoEngine {
     public static func parseRSAPrivateKey(fromPEM pem: String) throws -> SecKey {
         var derData = try decodePEM(
             pem,
-            allowedHeaders: ["RSA PRIVATE KEY", "PRIVATE KEY"],
+            allowedHeaders: ["RSA PRIVATE KEY"],
             isPrivate: true
         )
         defer {
@@ -616,9 +667,9 @@ public enum VaultCryptoEngine {
         }
 
         let keySizeBits = SecKeyGetBlockSize(key) * 8
-        guard keySizeBits >= minimumRSAKeySizeBits else {
+        guard keySizeBits >= minimumRSAKeySizeBits, keySizeBits <= maximumRSAKeySizeBits else {
             throw VaultError.rsaDecryptionFailed(
-                detail: "RSA private key size \(keySizeBits) bits is below minimum \(minimumRSAKeySizeBits) bits"
+                detail: "RSA private key size \(keySizeBits) bits is outside supported bounds (\(minimumRSAKeySizeBits)...\(maximumRSAKeySizeBits) bits)"
             )
         }
         return key
@@ -644,9 +695,9 @@ public enum VaultCryptoEngine {
         }
 
         let keySizeBits = SecKeyGetBlockSize(key) * 8
-        guard keySizeBits >= minimumRSAKeySizeBits else {
+        guard keySizeBits >= minimumRSAKeySizeBits, keySizeBits <= maximumRSAKeySizeBits else {
             throw VaultError.rsaEncryptionFailed(
-                detail: "RSA public key size \(keySizeBits) bits is below minimum \(minimumRSAKeySizeBits) bits"
+                detail: "RSA public key size \(keySizeBits) bits is outside supported bounds (\(minimumRSAKeySizeBits)...\(maximumRSAKeySizeBits) bits)"
             )
         }
         return key
@@ -708,6 +759,16 @@ public enum VaultCryptoEngine {
     }
 
     private static func decodePEM(_ pem: String, allowedHeaders: [String], isPrivate: Bool) throws -> Data {
+        func pemError(_ detail: String) -> VaultError {
+            isPrivate
+                ? VaultError.rsaDecryptionFailed(detail: detail)
+                : VaultError.rsaEncryptionFailed(detail: detail)
+        }
+
+        guard pem.utf8.count <= maxPEMByteLength else {
+            throw pemError("PEM input exceeds maximum allowed size (\(maxPEMByteLength / 1024) KB)")
+        }
+
         let normalized = pem
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -721,11 +782,17 @@ public enum VaultCryptoEngine {
               let firstLine = lines.first,
               let lastLine = lines.last
         else {
-            if isPrivate {
-                throw VaultError.rsaDecryptionFailed(detail: "Malformed PEM structure for RSA private key")
-            } else {
-                throw VaultError.rsaEncryptionFailed(detail: "Malformed PEM structure for RSA public key")
-            }
+            throw pemError(
+                isPrivate
+                    ? "Malformed PEM structure for RSA private key"
+                    : "Malformed PEM structure for RSA public key"
+            )
+        }
+
+        if isPrivate && (firstLine == "-----BEGIN PRIVATE KEY-----" || lastLine == "-----END PRIVATE KEY-----") {
+            throw VaultError.rsaDecryptionFailed(
+                detail: "Unsupported PKCS#8 'PRIVATE KEY' PEM format; PKCS#1 'RSA PRIVATE KEY' is required"
+            )
         }
 
         var matchedHeader: String?
@@ -737,20 +804,85 @@ public enum VaultCryptoEngine {
         }
 
         guard matchedHeader != nil else {
+            throw pemError(
+                isPrivate
+                    ? "Unexpected PEM header/footer for RSA private key"
+                    : "Unexpected PEM header/footer for RSA public key"
+            )
+        }
+
+        let bodyLines = lines.dropFirst().dropLast()
+        guard !bodyLines.isEmpty else {
+            throw pemError(
+                isPrivate
+                    ? "Empty base64 payload in RSA private key PEM"
+                    : "Empty base64 payload in RSA public key PEM"
+            )
+        }
+
+        var cleanedBodyBytes: [UInt8] = []
+        cleanedBodyBytes.reserveCapacity(pem.utf8.count)
+
+        for line in bodyLines {
+            guard !line.contains("-----") else {
+                throw pemError("Unexpected PEM boundary marker inside payload")
+            }
+            for byte in line.utf8 {
+                if byte == 0x20 || byte == 0x09 || byte == 0x0D || byte == 0x0A {
+                    continue
+                }
+                let isValidBase64Byte =
+                    (byte >= 0x41 && byte <= 0x5A) // A-Z
+                    || (byte >= 0x61 && byte <= 0x7A) // a-z
+                    || (byte >= 0x30 && byte <= 0x39) // 0-9
+                    || byte == 0x2B // +
+                    || byte == 0x2F // /
+                    || byte == 0x3D // =
+                guard isValidBase64Byte else {
+                    throw pemError(
+                        isPrivate
+                            ? "Invalid character in base64 payload of RSA private key PEM"
+                            : "Invalid character in base64 payload of RSA public key PEM"
+                    )
+                }
+                cleanedBodyBytes.append(byte)
+            }
+        }
+        defer {
             if isPrivate {
-                throw VaultError.rsaDecryptionFailed(detail: "Unexpected PEM header/footer for RSA private key")
-            } else {
-                throw VaultError.rsaEncryptionFailed(detail: "Unexpected PEM header/footer for RSA public key")
+                cleanedBodyBytes.withUnsafeMutableBytes { buf in
+                    if let base = buf.baseAddress, buf.count > 0 {
+                        _ = Darwin.memset_s(base, buf.count, 0, buf.count)
+                    }
+                }
             }
         }
 
-        let body = lines.dropFirst().dropLast().joined()
-        guard let der = Data(base64Encoded: body, options: [.ignoreUnknownCharacters]), !der.isEmpty else {
+        guard !cleanedBodyBytes.isEmpty else {
+            throw pemError(
+                isPrivate
+                    ? "Invalid base64 payload in RSA private key PEM"
+                    : "Invalid base64 payload in RSA public key PEM"
+            )
+        }
+
+        var base64Data = Data(cleanedBodyBytes)
+        defer {
             if isPrivate {
-                throw VaultError.rsaDecryptionFailed(detail: "Invalid base64 payload in RSA private key PEM")
-            } else {
-                throw VaultError.rsaEncryptionFailed(detail: "Invalid base64 payload in RSA public key PEM")
+                base64Data.withUnsafeMutableBytes { buf in
+                    if let base = buf.baseAddress, buf.count > 0 {
+                        _ = Darwin.memset_s(base, buf.count, 0, buf.count)
+                    }
+                }
             }
+        }
+
+        guard let der = Data(base64Encoded: base64Data), !der.isEmpty else {
+            throw pemError(
+                isPrivate
+                    ? "Invalid base64 payload in RSA private key PEM"
+                    : "Invalid base64 payload in RSA public key PEM"
+            )
         }
         return der
     }

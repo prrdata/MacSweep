@@ -28,8 +28,7 @@ public struct TrashedAppNotice: Identifiable, Sendable, Equatable {
 /// Notifies MacSweep whenever the user drags an `.app` into Trash so its orphaned Library leftovers can be reviewed.
 @MainActor
 public final class TrashWatcherService {
-    private var source: DispatchSourceFileSystemObject?
-    private var fileDescriptor: Int32 = -1
+    nonisolated(unsafe) private var activeSource: DispatchSourceFileSystemObject?
     private var knownTrashedApps: Set<String> = []
     private var onNewTrashedApp: ((TrashedAppNotice) -> Void)?
 
@@ -37,13 +36,17 @@ public final class TrashWatcherService {
 
     public init() {}
 
-    public func start(onNewTrashedApp: @escaping (TrashedAppNotice) -> Void) {
+    deinit {
+        activeSource?.cancel()
+    }
+
+    @discardableResult
+    public func start(onNewTrashedApp: @escaping (TrashedAppNotice) -> Void) -> Bool {
         stop()
         let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
-        let fd = trashURL.path.withCString { Darwin.open($0, O_EVTONLY) }
-        guard fd >= 0 else { return }
+        let fd = trashURL.path.withCString { Darwin.open($0, O_EVTONLY | O_CLOEXEC) }
+        guard fd >= 0 else { return false }
 
-        self.fileDescriptor = fd
         self.onNewTrashedApp = onNewTrashedApp
         self.knownTrashedApps = currentTrashedAppNames(at: trashURL)
 
@@ -55,19 +58,19 @@ public final class TrashWatcherService {
         src.setEventHandler { [weak self] in
             self?.handleTrashChange(trashURL: trashURL)
         }
-        src.setCancelHandler { [weak self] in
-            guard let self, self.fileDescriptor >= 0 else { return }
-            Darwin.close(self.fileDescriptor)
-            self.fileDescriptor = -1
+        let fdToClose = fd
+        src.setCancelHandler {
+            _ = Darwin.close(fdToClose)
         }
-        self.source = src
+        self.activeSource = src
         self.isRunning = true
         src.resume()
+        return true
     }
 
     public func stop() {
-        source?.cancel()
-        source = nil
+        activeSource?.cancel()
+        activeSource = nil
         isRunning = false
         onNewTrashedApp = nil
     }

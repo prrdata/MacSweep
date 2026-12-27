@@ -35,6 +35,11 @@ public struct TOCTOUValidator: Sendable {
             return .failure(.blocked(preBlock))
         }
 
+        // 1b. Enforce authorized root allowlist (blocks forged/unauthorized ScanItem.allowedRoot).
+        guard blocklist.isAuthorizedRoot(item.allowedRoot) else {
+            return .failure(.blocked(.outsideAllowedRoot(path: item.allowedRoot)))
+        }
+
         // 2. Full O_NOFOLLOW component walk & symlink-escape check from allowedRoot.
         let allowBrokenSymlink = (item.category == .brokenSymlink)
         let validated: ValidatedPathInfo
@@ -69,6 +74,13 @@ public struct TOCTOUValidator: Sendable {
             return .failure(.blocked(targetBlock))
         }
 
+        // 3b. Hardlink protection: refuse moving multi-linked regular files to Trash.
+        if validated.stat.entryType == .regularFile && validated.stat.linkCount > 1 {
+            return .failure(.blocked(.unsupportedEntryType(
+                detail: "Hardlinked regular file (link count \(validated.stat.linkCount)) at \(validated.canonicalPath)"
+            )))
+        }
+
         // 4. Verify parent directory writability so read-only dirs report structured permissionDenied.
         guard validated.parentWritable else {
             return .failure(.permissionDenied(
@@ -78,6 +90,15 @@ public struct TOCTOUValidator: Sendable {
         }
 
         // 5. TOCTOU fingerprint identity verification.
+        if PathCanonicalizer.canonicalCompareKey(validated.canonicalPath)
+            != PathCanonicalizer.canonicalCompareKey(expected.canonicalPath)
+        {
+            return .failure(.toctouMismatch(
+                path: validated.canonicalPath,
+                detail: "Canonical path changed since scan (expected '\(expected.canonicalPath)', got '\(validated.canonicalPath)')"
+            ))
+        }
+
         let actual = validated.stat
         if actual.deviceID != expected.deviceID || actual.inode != expected.inode {
             return .failure(.toctouMismatch(
@@ -97,6 +118,16 @@ public struct TOCTOUValidator: Sendable {
             return .failure(.toctouMismatch(
                 path: validated.canonicalPath,
                 detail: "Modification timestamp changed since scan"
+            ))
+        }
+
+        if let expectedCSec = expected.ctimeSeconds,
+           let expectedCNSec = expected.ctimeNanoseconds,
+           (actual.ctimeSeconds != expectedCSec || actual.ctimeNanoseconds != expectedCNSec)
+        {
+            return .failure(.toctouMismatch(
+                path: validated.canonicalPath,
+                detail: "Inode metadata change timestamp (ctime) changed since scan"
             ))
         }
 

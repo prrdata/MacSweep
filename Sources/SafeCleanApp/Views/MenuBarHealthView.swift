@@ -27,7 +27,7 @@ struct MenuBarHealthView: View {
                     Text("MacSweep")
                         .font(CalmTheme.Typography.rowTitle)
                         .foregroundStyle(.primary)
-                    Text("v4.2")
+                    Text("v4.3")
                         .font(CalmTheme.Typography.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -74,7 +74,7 @@ struct MenuBarHealthView: View {
                 HStack {
                     Label(
                         "Battery: \(battery)%\(health.isCharging ? " (Charging)" : "")",
-                        systemImage: health.isCharging ? "battery.100.bolt" : "battery.75"
+                        systemImage: batterySymbolName(percent: battery, isCharging: health.isCharging)
                     )
                     .font(CalmTheme.Typography.caption)
                     .foregroundStyle(.primary)
@@ -105,6 +105,7 @@ struct MenuBarHealthView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(CalmTheme.accent)
                 .controlSize(.small)
+                .disabled(viewModel.isScanning || viewModel.isExecuting)
 
                 Button {
                     openMainWindow()
@@ -142,6 +143,17 @@ struct MenuBarHealthView: View {
     private func openMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: "main")
+    }
+
+    private func batterySymbolName(percent: Int, isCharging: Bool) -> String {
+        if isCharging { return "battery.100.bolt" }
+        switch percent {
+        case 88...: return "battery.100"
+        case 63..<88: return "battery.75"
+        case 38..<63: return "battery.50"
+        case 13..<38: return "battery.25"
+        default: return "battery.0"
+        }
     }
 
     private func fmt(_ bytes: UInt64) -> String {

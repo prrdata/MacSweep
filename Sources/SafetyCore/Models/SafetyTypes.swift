@@ -206,7 +206,10 @@ public struct ExecutionReport: Sendable, Equatable {
     public var totalReclaimableBytes: UInt64 {
         results
             .filter { $0.status == .previewEligible || $0.status == .movedToTrash }
-            .reduce(0) { $0 + $1.item.sizeBytes }
+            .reduce(UInt64(0)) { partial, result in
+                let (sum, overflow) = partial.addingReportingOverflow(result.item.sizeBytes)
+                return overflow ? UInt64.max : sum
+            }
     }
 
     public init(

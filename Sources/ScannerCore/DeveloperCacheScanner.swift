@@ -222,29 +222,64 @@ public struct DeveloperCacheScanner: Sendable {
                 continue
             }
 
-            let rootURL = environment.homeDirectory.appendingPathComponent(profile.relativeAllowedRoot)
-            let targetURL = environment.homeDirectory.appendingPathComponent(profile.relativeTargetPath)
+            let normRoot: String
+            switch environment.safeSubdirectoryPath(relativeToHome: profile.relativeAllowedRoot) {
+            case .directory(let verified):
+                normRoot = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to traverse symlinked developer cache root '\(profile.relativeAllowedRoot)' (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .permissionDenied(let deniedPath, let detail):
+                diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+                continue
+            case .missing, .notADirectory:
+                continue
+            }
 
-            guard FileManager.default.fileExists(atPath: targetURL.path) else { continue }
-            let normRoot = PathCanonicalizer.normalizeExistingRoot(rootURL.path)
+            let normTarget: String
+            switch environment.safeSubdirectoryPath(relativeToHome: profile.relativeTargetPath) {
+            case .directory(let verified):
+                normTarget = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to traverse symlinked developer cache target '\(profile.relativeTargetPath)' (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .permissionDenied(let deniedPath, let detail):
+                diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+                continue
+            case .missing, .notADirectory:
+                continue
+            }
 
             if profile.scanChildren {
-                let normTarget = PathCanonicalizer.normalizeExistingRoot(targetURL.path)
-                let children: [String]
-                do {
-                    children = try FileManager.default.contentsOfDirectory(atPath: normTarget).sorted()
-                } catch let err as NSError {
+                let entries: [BulkDirEntry]
+                switch FastDirectoryWalker.listDirectory(at: normTarget) {
+                case .success(let list):
+                    entries = list.sorted { $0.name < $1.name }
+                case .failure(let err):
                     diagnostics.append(
                         ScanDiagnostic(
                             path: normTarget,
-                            severity: (err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoPermissionError) ? .permissionDenied : .warning,
-                            message: err.localizedDescription
+                            severity: err.isPermissionDenied ? .permissionDenied : .warning,
+                            message: err.description
                         )
                     )
                     continue
                 }
-                for child in children where child != ".DS_Store" {
-                    let childPath = normTarget + "/" + child
+
+                for entry in entries where entry.name != ".DS_Store" {
+                    let childPath = normTarget + "/" + entry.name
                     guard seen.insert(childPath).inserted else { continue }
                     let item = safetyEngine.classifyCandidate(
                         path: childPath,
@@ -259,7 +294,6 @@ public struct DeveloperCacheScanner: Sendable {
                     }
                 }
             } else {
-                let normTarget = PathCanonicalizer.normalizeSystemPrefix(targetURL.path)
                 guard seen.insert(normTarget).inserted else { continue }
                 let item = safetyEngine.classifyCandidate(
                     path: normTarget,

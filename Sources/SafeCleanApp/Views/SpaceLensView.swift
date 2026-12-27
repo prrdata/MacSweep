@@ -314,6 +314,7 @@ private struct TreemapView: View {
                             hoveredIndex = hovering ? idx : (hoveredIndex == idx ? nil : hoveredIndex)
                         }
                         .help("\(entry.node.name) — \(entry.node.formattedSize)")
+                        .accessibilityLabel("\(entry.node.name), \(entry.node.formattedSize)")
                     }
                 }
             }

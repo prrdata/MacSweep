@@ -38,6 +38,19 @@ public struct AppPreferences: Sendable {
         allowOnlineKAnonymity: false
     )
 
+    public func sanitized() -> AppPreferences {
+        let def = Self.defaults
+        var copy = self
+        copy.largeFileMinMB = largeFileMinMB.isFinite
+            ? min(max(largeFileMinMB, 1), 1_048_576)
+            : def.largeFileMinMB
+        copy.duplicateMinMB = duplicateMinMB.isFinite
+            ? min(max(duplicateMinMB, 1), 1_048_576)
+            : def.duplicateMinMB
+        copy.oldFileMinDays = min(max(oldFileMinDays, 1), 36_500)
+        return copy
+    }
+
     public static func load(from store: UserDefaults = .standard) -> AppPreferences {
         let def = AppPreferences.defaults
         return AppPreferences(
@@ -50,18 +63,19 @@ public struct AppPreferences: Sendable {
             excludedPatternsText: store.string(forKey: Keys.excludedPatternsText) ?? def.excludedPatternsText,
             trashWatcherEnabled: store.object(forKey: Keys.trashWatcherEnabled) as? Bool ?? def.trashWatcherEnabled,
             allowOnlineKAnonymity: store.object(forKey: Keys.allowOnlineKAnonymity) as? Bool ?? def.allowOnlineKAnonymity
-        )
+        ).sanitized()
     }
 
     public func save(to store: UserDefaults = .standard) {
-        store.set(includeXcodeDerivedData, forKey: Keys.includeXcodeDerivedData)
-        store.set(includeXcodeArchives, forKey: Keys.includeXcodeArchives)
-        store.set(includeXcodeDeviceSupport, forKey: Keys.includeXcodeDeviceSupport)
-        store.set(largeFileMinMB, forKey: Keys.largeFileMinMB)
-        store.set(oldFileMinDays, forKey: Keys.oldFileMinDays)
-        store.set(duplicateMinMB, forKey: Keys.duplicateMinMB)
-        store.set(excludedPatternsText, forKey: Keys.excludedPatternsText)
-        store.set(trashWatcherEnabled, forKey: Keys.trashWatcherEnabled)
-        store.set(allowOnlineKAnonymity, forKey: Keys.allowOnlineKAnonymity)
+        let clean = sanitized()
+        store.set(clean.includeXcodeDerivedData, forKey: Keys.includeXcodeDerivedData)
+        store.set(clean.includeXcodeArchives, forKey: Keys.includeXcodeArchives)
+        store.set(clean.includeXcodeDeviceSupport, forKey: Keys.includeXcodeDeviceSupport)
+        store.set(clean.largeFileMinMB, forKey: Keys.largeFileMinMB)
+        store.set(clean.oldFileMinDays, forKey: Keys.oldFileMinDays)
+        store.set(clean.duplicateMinMB, forKey: Keys.duplicateMinMB)
+        store.set(clean.excludedPatternsText, forKey: Keys.excludedPatternsText)
+        store.set(clean.trashWatcherEnabled, forKey: Keys.trashWatcherEnabled)
+        store.set(clean.allowOnlineKAnonymity, forKey: Keys.allowOnlineKAnonymity)
     }
 }

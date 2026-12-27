@@ -67,6 +67,7 @@ struct AppUninstallerView: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .help("Rescan Applications")
+                .accessibilityLabel("Rescan Applications")
                 .disabled(viewModel.isScanning)
             }
             .padding(.horizontal, 12)
@@ -208,7 +209,7 @@ struct AppUninstallerView: View {
             Button("Clear") {
                 viewModel.clearSelection()
             }
-            .disabled(viewModel.selectedItemIDs.isEmpty)
+            .disabled(viewModel.selectedItems.isEmpty)
             Button {
                 viewModel.runDryRunPreview()
             } label: {

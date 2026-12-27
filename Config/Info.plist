@@ -19,16 +19,35 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>4.2.0</string>
+    <string>4.3.0</string>
     <key>CFBundleVersion</key>
-    <string>6</string>
+    <string>7</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <false/>
+        <key>NSAllowsLocalNetworking</key>
+        <false/>
+    </dict>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>MacSweep scans Desktop read-only when you run Space Lens, Duplicates, Similar Photos, or Large &amp; Old Files.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>MacSweep scans Documents read-only when you run Space Lens, Duplicates, or Large &amp; Old Files.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>MacSweep scans Downloads to find forgotten installers, duplicates, and large or old files before Dry-Run Preview.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 MacSweep Contributors. MIT License.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>MacSweep inspects mounted network volumes in read-only mode only when you explicitly select one.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>MacSweep accesses external drives only when you explicitly choose a connected drive in Space Lens, Duplicates, Similar Photos, or Large &amp; Old Files.</string>
 </dict>
 </plist>

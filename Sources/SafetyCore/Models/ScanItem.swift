@@ -103,6 +103,8 @@ public struct ItemFingerprint: Codable, Sendable, Equatable {
     public let statSizeBytes: UInt64
     public let mtimeSeconds: Int64
     public let mtimeNanoseconds: Int64
+    public let ctimeSeconds: Int64?
+    public let ctimeNanoseconds: Int64?
 
     public init(
         canonicalPath: String,
@@ -111,7 +113,9 @@ public struct ItemFingerprint: Codable, Sendable, Equatable {
         entryType: FileEntryType,
         statSizeBytes: UInt64,
         mtimeSeconds: Int64,
-        mtimeNanoseconds: Int64
+        mtimeNanoseconds: Int64,
+        ctimeSeconds: Int64? = nil,
+        ctimeNanoseconds: Int64? = nil
     ) {
         self.canonicalPath = canonicalPath
         self.deviceID = deviceID
@@ -120,6 +124,8 @@ public struct ItemFingerprint: Codable, Sendable, Equatable {
         self.statSizeBytes = statSizeBytes
         self.mtimeSeconds = mtimeSeconds
         self.mtimeNanoseconds = mtimeNanoseconds
+        self.ctimeSeconds = ctimeSeconds
+        self.ctimeNanoseconds = ctimeNanoseconds
     }
 }
 

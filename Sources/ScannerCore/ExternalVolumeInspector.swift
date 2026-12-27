@@ -172,8 +172,22 @@ public enum ExternalVolumeInspector {
         let fsType = values?.volumeLocalizedFormatDescription ?? "External"
         let isRemovable = values?.volumeIsRemovable ?? false
         let isEjectable = values?.volumeIsEjectable ?? false
-        let isReadOnly = values?.volumeIsReadOnly ?? false
-        let isLocal = values?.volumeIsLocal ?? true
+
+        // Fail closed when volume resource metadata is unavailable.
+        var isReadOnly = values?.volumeIsReadOnly ?? true
+        let isLocal = values?.volumeIsLocal ?? false
+
+        // Fail closed to read-only if the volume root cannot be enumerated (e.g. EACCES on a protected Time Machine volume).
+        if (try? FileManager.default.contentsOfDirectory(atPath: canonical)) == nil {
+            isReadOnly = true
+        }
+
+        // Treat any secondary bootable macOS volume as strictly read-only.
+        let secondaryBootMarker = canonical + "/System/Library/CoreServices/SystemVersion.plist"
+        if FileManager.default.fileExists(atPath: secondaryBootMarker) {
+            isReadOnly = true
+        }
+
         let isTM = detectTimeMachineBackup(at: URL(fileURLWithPath: canonical, isDirectory: true))
 
         return ExternalVolume(
@@ -197,6 +211,9 @@ public enum ExternalVolumeInspector {
         let classicMarkers = [
             "Backups.backupdb",
             "backup_manifest.plist",
+            ".com.apple.timemachine.donotpresent",
+            ".com.apple.timemachine.supported",
+            ".MobileBackups",
         ]
         for marker in classicMarkers {
             if fm.fileExists(atPath: mountURL.appendingPathComponent(marker).path) {
@@ -204,14 +221,19 @@ public enum ExternalVolumeInspector {
             }
         }
 
-        // APFS Time Machine volumes carry `.backup` / `.previous` / `.interrupted` dated directories at root.
+        // APFS and network/bundle Time Machine volumes carry dated backup directories or sparsebundles at root.
         if let entries = try? fm.contentsOfDirectory(atPath: mountURL.path) {
             for entry in entries {
                 let lower = entry.lowercased()
-                if lower.hasSuffix(".backup")
+                if lower == ".com.apple.timemachine.donotpresent"
+                    || lower == ".com.apple.timemachine.supported"
+                    || lower == ".mobilebackups"
+                    || lower.hasSuffix(".backup")
                     || lower.hasSuffix(".previous")
                     || lower.hasSuffix(".interrupted")
                     || lower.hasSuffix(".backupbundle")
+                    || lower.hasSuffix(".inprogress")
+                    || lower.hasSuffix(".sparsebundle")
                 {
                     return true
                 }

@@ -11,11 +11,20 @@ A local-first, zero-telemetry, zero-`sudo` macOS 14+ cleanup, storage analysis, 
 - **Hard Blocklist & Session-Auth Protection:** Unconditionally blocks `/System`, `/usr`, `/bin`, `/sbin`, `/private/var/db`, SIP (`SF_RESTRICTED` / `com.apple.rootless`), immutable files (`uchg`/`schg`), Keychains, SSH/AWS/GPG keys, browser/Electron session stores (`Cookies`, `Local Storage`, `Session Storage`, `IndexedDB`, `Login Data`, `key4.db`, `logins.json`), developer credentials (`.npmrc`, `credentials.toml`, `gradle.properties`), running apps, code-signed `.app` `.lproj` resources, and MacSweep's own bundle/audit log.
 - **`O_NOFOLLOW` Symlink Escape Guard & TOCTOU Re-Validation:** Walks parent directories with `openat(..., O_NOFOLLOW | O_DIRECTORY)` and verifies `(st_dev, st_ino, entryType, size, mtime)` via `fstatat(..., AT_SYMLINK_NOFOLLOW)` right before every Trash move.
 - **Tamper-Evident Hash-Chained Audit Log & Verified Undo:** Runs an atomic pre-flight audit writability check (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`) before moving any file to Trash (failing closed if Undo metadata cannot be persisted), writes atomic (`fsync` + `rename`) JSONL audit records with SHA-256 / directory-manifest digests, surfaces any audit write warnings in the UI, and supports single-item or full-session Undo (refusing silent overwrites or tampered Trash files).
-- **100% Offline & Zero Third-Party Dependencies:** Pure Apple frameworks (`Foundation`, `SwiftUI`, `AppKit`, `CryptoKit`, `Vision`, `Security`, `ImageIO`, `IOKit`, `Darwin`).
+- **Offline-First (Zero Telemetry; Opt-In HIBP k-Anonymity Only) & Zero Third-Party Dependencies:** Pure Apple frameworks (`Foundation`, `SwiftUI`, `AppKit`, `CryptoKit`, `LocalAuthentication`, `CommonCrypto`, `Observation`, `Vision`, `Security`, `ImageIO`, `IOKit`, `Darwin`).
 
 ---
 
-## Features (v4.2)
+## v4.3 Bank-Grade Security & QA Hardening
+
+- **Hardened macOS Compliance & Packaging:** Explicit TCC usage descriptions (`Desktop`, `Documents`, `Downloads`, `Removable Volumes`, `Network Volumes`), strict App Transport Security (`NSAllowsArbitraryLoads = false`, `NSAllowsLocalNetworking = false`), and locked-down Hardened Runtime entitlements (explicitly disabling JIT, unsigned executable memory, library validation bypass, DYLD environment variables, and executable page protection).
+- **Deterministic Zero-`sudo` Bundling:** `Scripts/bundle_debug_app.sh` validates both `Info.plist` and `SafeClean.entitlements` via `plutil -lint`, enforces path-prefix and non-symlink guards before assembly, automatically refreshes `AppIcon.icns` when the icon script changes, and supports optional `CODESIGN_IDENTITY` signing with `--timestamp` while preserving zero-`sudo` ad-hoc defaults.
+- **Secret & Export Leak Prevention:** `.gitignore` blocks accidental staging of `.msvault`, `.msrecovery`, `*.pem`, `*.key`, `*.csv`, `*.jsonl`, and keychain/certificate artifacts; Vault recovery keys, concealed clipboard timers, and encrypted storage remain strictly local.
+- **End-to-End Safety Verification:** Expanded automated test coverage and updated manual QA checklists spanning Password Vault/Watchtower/RSA-4096 recovery, Keep-One Guardrails, Security & Persistence Auditing, and Opt-In External Drives.
+
+---
+
+## Features (v4.3)
 
 | Module | Capabilities |
 | :--- | :--- |
@@ -58,19 +67,19 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 open ./build/Release/MacSweep.app
 ```
 
-For zero-risk manual testing inside the app, click **Launch Safe Demo Sandbox** on the Dashboard to spin up an isolated temporary fixture tree.
+For zero-risk manual testing inside the app, click **Launch Demo Sandbox** on the Dashboard to spin up an isolated temporary fixture tree.
 
 ---
 
 ## Architecture
 
 - `Sources/SafetyCore` — Zero-UI safety engine (`FastDirectoryWalker`, `POSIXInspector`, `SymlinkGuard`, `HardBlocklist`, `TOCTOUValidator`, `ContentHasher`, `AuditLogger`, `UndoService`, `SafetyEngine`).
-- `Sources/ScannerCore` — Headless scanners and services (`SystemJunkScanner`, `DeveloperCacheScanner`, `AppCacheProfileScanner`, `HeavyStorageScanner`, `OrphanedLeftoversScanner`, `AppUninstallerScanner`, `SpaceLensAnalyzer`, `DuplicateFileFinder`, `SimilarPhotoFinder`, `LargeOldFilesIndexer`, `LoginItemsInspector`, `PersistenceSecurityAuditor`, `MaintenanceService`, `ScanCoordinator`).
+- `Sources/ScannerCore` — Headless scanners and services (`SystemJunkScanner`, `DeveloperCacheScanner`, `AppCacheProfileScanner`, `HeavyStorageScanner`, `OrphanedLeftoversScanner`, `AppUninstallerScanner`, `SpaceLensAnalyzer`, `DuplicateFileFinder`, `SimilarPhotoFinder`, `LargeOldFilesIndexer`, `LoginItemsInspector`, `PersistenceSecurityAuditor`, `MaintenanceService`, `ExternalVolumeInspector`, `SystemHealthInspector`, `ScanCoordinator`).
 - `Sources/VaultCore` — Encrypted Password Vault & Watchtower engine (`SecureBytes`, `VaultCryptoEngine`, `BiometricAndKeychain`, `EncryptedVaultStore`, `PasswordCSVImporter`, `HIBPKAnonymityClient`, `PasswordStrengthAnalyzer`, `WatchtowerAuditor`, `PasswordGenerator`, `PasswordRotationAdvisor`).
 - `Sources/SafeCleanApp` — Native macOS 14+ SwiftUI application and `MenuBarExtra` companion.
 - `Tests/` — Hermetic `TestSupport` fixture builder + `SafetyCoreTests` + `ScannerCoreTests` + `VaultCoreTests`.
 
-See [PLAN.md](PLAN.md) for the threat model and security architecture, and [MANUAL_VERIFICATION_CHECKLIST.md](MANUAL_VERIFICATION_CHECKLIST.md) for the QA walkthrough.
+See [PLAN.md](PLAN.md) for the security architecture baseline, [AUDIT_AND_QA_SIGNOFF.md](AUDIT_AND_QA_SIGNOFF.md) for the v4.3 bank-grade audit remediation & 10-engineer QA signoff matrix, and [MANUAL_VERIFICATION_CHECKLIST.md](MANUAL_VERIFICATION_CHECKLIST.md) for the manual QA walkthrough.
 
 ## License
 

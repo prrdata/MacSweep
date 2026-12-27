@@ -46,7 +46,7 @@ struct ContentView: View {
                         )
                         Spacer(minLength: 0)
                     }
-                    Text("MacSweep 4.2")
+                    Text("MacSweep 4.3")
                         .font(CalmTheme.Typography.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -167,7 +167,10 @@ struct ContentView: View {
                     case .largeOldFiles:
                         LargeOldFilesView(viewModel: viewModel)
                     case .passwordVault:
-                        PasswordVaultView(vaultVM: viewModel.vaultViewModel)
+                        PasswordVaultView(
+                            vaultVM: viewModel.vaultViewModel,
+                            onPreferencesChanged: { viewModel.persistPreferences() }
+                        )
                     case .securityAudit:
                         SecurityAuditView(viewModel: viewModel)
                     case .maintenance:
@@ -207,7 +210,6 @@ struct ContentView: View {
                                 systemImage: "magnifyingglass"
                             )
                         }
-                        .keyboardShortcut("r", modifiers: .command)
                     }
 
                     if !viewModel.selectedItems.isEmpty {
@@ -218,6 +220,7 @@ struct ContentView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(CalmTheme.accent)
+                        .disabled(viewModel.isExecuting)
                     }
                 }
             }
@@ -269,11 +272,13 @@ struct ContentView: View {
         case .largeOldFiles:
             pillCount(viewModel.snapshot?.largeOldFiles.items.count ?? 0)
         case .passwordVault:
-            let compromised = viewModel.vaultViewModel.watchtowerSummary?.compromisedCount ?? 0
-            if compromised > 0 {
-                tintedPillCount(compromised, tint: CalmTheme.alert)
-            } else if viewModel.vaultViewModel.isUnlocked {
-                pillCount(viewModel.vaultViewModel.items.count)
+            if viewModel.vaultViewModel.isUnlocked {
+                let compromised = viewModel.vaultViewModel.watchtowerSummary?.compromisedCount ?? 0
+                if compromised > 0 {
+                    tintedPillCount(compromised, tint: CalmTheme.alert)
+                } else {
+                    pillCount(viewModel.vaultViewModel.items.count)
+                }
             }
         case .securityAudit:
             let suspicious = viewModel.snapshot?.securityAudit.suspiciousCount ?? 0
@@ -284,7 +289,7 @@ struct ContentView: View {
             }
         case .activityLog:
             let restorable = viewModel.auditRecords.filter {
-                $0.outcome == .movedToTrash && !viewModel.restoredRecordIDs.contains($0.id)
+                $0.outcome == .movedToTrash && $0.trashPath != nil && !viewModel.restoredRecordIDs.contains($0.id)
             }.count
             if restorable > 0 {
                 tintedPillCount(restorable, tint: CalmTheme.accent)

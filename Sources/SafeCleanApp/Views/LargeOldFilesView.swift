@@ -29,7 +29,7 @@ struct LargeOldFilesView: View {
             VolumeTargetPickerBar(viewModel: viewModel, section: .largeOldFiles)
             Divider()
 
-            if items.isEmpty && (viewModel.snapshot?.largeOldFiles.scannedFileCount ?? 0) == 0 {
+            if items.isEmpty && !viewModel.scannedSections.contains(.largeOldFiles) {
                 ContentUnavailableView {
                     Label(
                         viewModel.activeExternalVolume.map { "Index Large & Old Files on \($0.name)" }
@@ -53,17 +53,32 @@ struct LargeOldFilesView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CalmTheme.canvas)
             } else if items.isEmpty {
-                ContentUnavailableView(
-                    "No Files Matched Thresholds",
-                    systemImage: "checkmark.circle",
-                    description: Text(
-                        viewModel.activeExternalVolume.map {
-                            "No files on \($0.name) exceeded the size or age criteria outside excluded paths."
-                        } ?? "No files exceeded the size or age criteria outside excluded paths."
+                if !searchText.isEmpty {
+                    ContentUnavailableView {
+                        Label("No Matching Files", systemImage: "line.3.horizontal.decrease.circle")
+                    } description: {
+                        Text("No indexed files matched your search query.")
+                    } actions: {
+                        Button("Clear Search") {
+                            searchText = ""
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(CalmTheme.canvas)
+                } else {
+                    ContentUnavailableView(
+                        "No Files Matched Thresholds",
+                        systemImage: "checkmark.circle",
+                        description: Text(
+                            viewModel.activeExternalVolume.map {
+                                "No files on \($0.name) exceeded the size or age criteria outside excluded paths."
+                            } ?? "No files exceeded the size or age criteria outside excluded paths."
+                        )
                     )
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(CalmTheme.canvas)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(CalmTheme.canvas)
+                }
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -119,6 +134,10 @@ struct LargeOldFilesView: View {
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                         .frame(width: 68)
+                        .accessibilityLabel("Minimum large file size in megabytes")
+                        .onChange(of: viewModel.largeFileMinMB) { _, _ in
+                            viewModel.persistPreferences()
+                        }
                 }
 
                 HStack(spacing: 6) {
@@ -129,6 +148,10 @@ struct LargeOldFilesView: View {
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                         .frame(width: 60)
+                        .accessibilityLabel("Minimum old file age in days")
+                        .onChange(of: viewModel.oldFileMinDays) { _, _ in
+                            viewModel.persistPreferences()
+                        }
                 }
 
                 HStack(spacing: 6) {
@@ -138,6 +161,10 @@ struct LargeOldFilesView: View {
                     TextField(".git, node_modules, .photoslibrary", text: $viewModel.excludedPatternsText)
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
+                        .accessibilityLabel("Excluded path patterns")
+                        .onChange(of: viewModel.excludedPatternsText) { _, _ in
+                            viewModel.persistPreferences()
+                        }
                 }
 
                 Button("Re-Index") {
@@ -151,6 +178,7 @@ struct LargeOldFilesView: View {
             TextField("Filter indexed files by path or reason...", text: $searchText)
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.small)
+                .accessibilityLabel("Filter indexed files")
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)

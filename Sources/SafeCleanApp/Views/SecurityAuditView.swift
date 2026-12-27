@@ -29,7 +29,7 @@ struct SecurityAuditView: View {
             headerBar
             Divider()
 
-            if viewModel.snapshot == nil {
+            if !viewModel.scannedSections.contains(.securityAudit) {
                 ContentUnavailableView {
                     Label("Audit macOS Persistence & Code Signatures", systemImage: "checkmark.shield")
                 } description: {
@@ -40,6 +40,7 @@ struct SecurityAuditView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(CalmTheme.accent)
+                    .disabled(viewModel.isScanning)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CalmTheme.canvas)
@@ -95,12 +96,14 @@ struct SecurityAuditView: View {
                         Text(f.rawValue).tag(f)
                     }
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 520)
+                .accessibilityLabel("Filter persistence items")
 
                 Spacer()
 
-                if viewModel.snapshot != nil {
+                if viewModel.scannedSections.contains(.securityAudit) {
                     CalmBadge(
                         text: "\(items.count) item(s)",
                         tint: CalmTheme.muted
@@ -125,7 +128,9 @@ struct SecurityAuditView: View {
                             EmptyView()
                         }
                         .toggleStyle(.checkbox)
+                        .labelsHidden()
                         .disabled(!scanItem.isSelectableForTrash)
+                        .accessibilityLabel("Select \(item.name)")
                     }
 
                     Text(item.name)

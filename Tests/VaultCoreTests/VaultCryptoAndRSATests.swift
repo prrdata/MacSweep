@@ -346,7 +346,7 @@ struct VaultCryptoAndRSATests {
             let verifierStore = EncryptedVaultStore(
                 vaultFileURL: tamperedURL,
                 policy: .fastForTests,
-                keychain: keychain,
+                keychain: InMemoryVaultKeychainStore(),
                 biometrics: MockBiometricAuthProvider()
             )
             do {

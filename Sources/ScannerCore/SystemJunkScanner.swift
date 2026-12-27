@@ -18,7 +18,7 @@ public struct SystemJunkScanner: Sendable {
     public let environment: ScanEnvironment
     public let safetyEngine: SafetyEngine
 
-    /// Apple system cache entries kept protected by default to avoid disrupting macOS services.
+    /// Apple system cache entries kept protected by default to avoid disrupting macOS services (matched case-insensitively).
     public static let protectedAppleCacheNames: Set<String> = [
         "com.apple.bird",
         "com.apple.CloudKit",
@@ -29,6 +29,61 @@ public struct SystemJunkScanner: Sendable {
         "GeoServices",
         "FamilyCircle",
         "PassKit",
+        "metadata",
+        "AudioUnitCache",
+        "FontRegistry",
+        "Wallpaper",
+        "Apple",
+        "SiriTTS",
+        "VoiceTrigger",
+    ]
+
+    private static let protectedAppleCacheNamesLower: Set<String> = Set(
+        protectedAppleCacheNames.map { $0.lowercased() }
+    )
+
+    /// Well-known top-level non-dotted cache directories mapped to their owning app bundle IDs
+    /// so active browser/Electron/dev app caches lock automatically while the app is running.
+    private static let knownCacheFolderBundleIDs: [String: [String]] = [
+        "google": ["com.google.Chrome", "com.google.Chrome.canary"],
+        "bravesoftware": ["com.brave.Browser"],
+        "firefox": ["org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly"],
+        "microsoft edge": ["com.microsoft.edgemac"],
+        "spotify": ["com.spotify.client"],
+        "slack": ["com.tinyspeck.slackmacgap"],
+        "discord": ["com.hnc.Discord"],
+        "cursor": ["com.todesktop.230313mzl4w4u92"],
+        "visual studio code": ["com.microsoft.VSCode"],
+        "code": ["com.microsoft.VSCode"],
+        "cocoapods": ["com.apple.dt.Xcode"],
+        "swiftpm": ["com.apple.dt.Xcode"],
+        "homebrew": [],
+        "pip": [],
+        "uv": [],
+        "yarn": [],
+    ]
+
+    /// Legacy macOS full language folder names mapped from/to ISO-639 primary language codes.
+    private static let legacyLanguageNamesByISO639: [String: String] = [
+        "en": "english",
+        "fr": "french",
+        "de": "german",
+        "ja": "japanese",
+        "es": "spanish",
+        "it": "italian",
+        "nl": "dutch",
+        "pt": "portuguese",
+        "ko": "korean",
+        "ru": "russian",
+        "zh": "chinese",
+    ]
+
+    /// Sensitive Application Support folders skipped during `.lproj` localization walks.
+    private static let skippedLanguageWalkDirectories: Set<String> = [
+        "mobilesync",
+        "addressbook",
+        "clouddocs",
+        "macsweep",
     ]
 
     public static let logExtensions: Set<String> = [
@@ -50,16 +105,14 @@ public struct SystemJunkScanner: Sendable {
 
         try Task.checkCancellation()
         scanBrokenSymlinks(
-            in: environment.userCachesDirectory,
-            allowedRoot: environment.userCachesDirectory.path,
+            relativeHomeSubpath: "Library/Caches",
             maxDepth: 4,
             into: &items,
             diagnostics: &diagnostics,
             seenPaths: &seenPaths
         )
         scanBrokenSymlinks(
-            in: environment.userLogsDirectory,
-            allowedRoot: environment.userLogsDirectory.path,
+            relativeHomeSubpath: "Library/Logs",
             maxDepth: 4,
             into: &items,
             diagnostics: &diagnostics,
@@ -69,7 +122,7 @@ public struct SystemJunkScanner: Sendable {
         try Task.checkCancellation()
         if environment.includeXcodeDerivedData {
             scanXcodeDirectory(
-                directory: environment.xcodeDerivedDataDirectory,
+                relativeHomeSubpath: "Library/Developer/Xcode/DerivedData",
                 category: .xcodeDerivedData,
                 label: "Xcode DerivedData build cache (opt-in; regenerated on next build)",
                 into: &items,
@@ -89,7 +142,7 @@ public struct SystemJunkScanner: Sendable {
         try Task.checkCancellation()
         if environment.includeXcodeArchives {
             scanXcodeDirectory(
-                directory: environment.xcodeArchivesDirectory,
+                relativeHomeSubpath: "Library/Developer/Xcode/Archives",
                 category: .xcodeArchive,
                 label: "Xcode Archive containing .xcarchive/dSYMs (opt-in; verify symbolication backups first)",
                 into: &items,
@@ -128,10 +181,10 @@ public struct SystemJunkScanner: Sendable {
         diagnostics: inout [ScanDiagnostic],
         seenPaths: inout Set<String>
     ) {
-        let cachesURL = environment.userCachesDirectory
-        guard let children = listDirectory(at: cachesURL, diagnostics: &diagnostics) else { return }
-
-        let normRoot = PathCanonicalizer.normalizeExistingRoot(cachesURL.path)
+        guard let normRoot = resolveHomeSubdirectory("Library/Caches", diagnostics: &diagnostics) else {
+            return
+        }
+        guard let children = listDirectory(at: URL(fileURLWithPath: normRoot), diagnostics: &diagnostics) else { return }
 
         for name in children {
             if name == ".DS_Store" { continue }
@@ -145,21 +198,12 @@ public struct SystemJunkScanner: Sendable {
                 continue
             }
 
-            // Handle symlinks cleanly via SafetyEngine (flags broken in-root symlinks or blocks escapes).
-            if st.entryType == .symlink {
-                let rawTarget = (try? POSIXInspector.readlinkPath(childPath).get()) ?? "<unreadable>"
-                let item = safetyEngine.classifyCandidate(
-                    path: childPath,
-                    allowedRoot: normRoot,
-                    category: .brokenSymlink,
-                    defaultRisk: .review,
-                    reason: "Symlink inside Library/Caches pointing to '\(rawTarget)'"
-                )
-                items.append(item)
-                continue
-            }
-
-            if Self.protectedAppleCacheNames.contains(name) || name.hasPrefix("com.apple.") {
+            // Apply case-insensitive Apple system cache guard BEFORE symlink/cache classification.
+            let lowerName = name.lowercased()
+            let isAppleProtected = Self.protectedAppleCacheNamesLower.contains(lowerName)
+                || lowerName.hasPrefix("com.apple.")
+                || lowerName.hasPrefix("group.com.apple.")
+            if isAppleProtected {
                 let size = ContentHasher.measureSizeNoFollow(at: childPath)
                 items.append(
                     ScanItem(
@@ -178,14 +222,58 @@ public struct SystemJunkScanner: Sendable {
                 continue
             }
 
-            let inferredBundleID: String? = name.contains(".") ? name : nil
+            // For top-level symlinks in Library/Caches, check statFollowPath: only flag genuinely broken symlinks
+            // or escaping symlinks (never flag valid live in-root symlinks as broken).
+            if st.entryType == .symlink {
+                let rawTarget = (try? POSIXInspector.readlinkPath(childPath).get()) ?? "<unreadable>"
+                let followResult = POSIXInspector.statFollowPath(childPath)
+                if case .failure(let err) = followResult, err.isNotFound {
+                    let item = safetyEngine.classifyCandidate(
+                        path: childPath,
+                        allowedRoot: normRoot,
+                        category: .brokenSymlink,
+                        defaultRisk: .review,
+                        reason: "Broken symlink inside Library/Caches pointing to missing target '\(rawTarget)'"
+                    )
+                    items.append(item)
+                } else {
+                    let validation = safetyEngine.symlinkGuard.validate(
+                        path: childPath,
+                        allowedRoot: normRoot,
+                        allowBrokenSymlink: false
+                    )
+                    if case .blocked(let blockReason) = validation {
+                        items.append(
+                            ScanItem(
+                                path: childPath,
+                                allowedRoot: normRoot,
+                                category: .brokenSymlink,
+                                riskBadge: .protected,
+                                sizeBytes: st.sizeBytes,
+                                reason: blockReason.description,
+                                fingerprint: nil,
+                                modifiedAt: st.modifiedDate,
+                                blockReason: blockReason
+                            )
+                        )
+                    }
+                }
+                continue
+            }
+
+            var associatedIDs: [String] = []
+            if let mapped = Self.knownCacheFolderBundleIDs[lowerName] {
+                associatedIDs.append(contentsOf: mapped)
+            }
+            let inferredBundleID: String? = name.contains(".") ? name : associatedIDs.first
+
             let latestMod = latestModifiedDate(at: childPath, stat: st)
             let ageDays = daysBetween(latestMod, and: environment.referenceDate)
-            let isRecent = ageDays < 1
-            let risk: RiskBadge = isRecent ? .review : .safe
-            let reason = isRecent
-                ? "Recently modified user cache (< 24 hours old); review before moving to Trash"
-                : "Stale user application cache in Library/Caches (last modified \(max(0, ageDays)) days ago)"
+            let isStale = ageDays >= environment.staleCacheAgeDays
+            let risk: RiskBadge = isStale ? .safe : .review
+            let reason = isStale
+                ? "Stale user application cache in Library/Caches (last modified \(max(0, ageDays)) days ago)"
+                : "Recently modified user cache (modified \(max(0, ageDays)) days ago, stale threshold \(environment.staleCacheAgeDays)d); review before moving to Trash"
 
             let item = safetyEngine.classifyCandidate(
                 path: childPath,
@@ -193,7 +281,8 @@ public struct SystemJunkScanner: Sendable {
                 category: .userCache,
                 defaultRisk: risk,
                 reason: reason,
-                associatedBundleID: inferredBundleID
+                associatedBundleID: inferredBundleID,
+                associatedBundleIDs: associatedIDs
             )
             items.append(item)
         }
@@ -202,16 +291,17 @@ public struct SystemJunkScanner: Sendable {
     // MARK: - Broken Symlinks (Non-Following Walk)
 
     private func scanBrokenSymlinks(
-        in directory: URL,
-        allowedRoot: String,
+        relativeHomeSubpath: String,
         maxDepth: Int,
         into items: inout [ScanItem],
         diagnostics: inout [ScanDiagnostic],
         seenPaths: inout Set<String>
     ) {
-        let normRoot = PathCanonicalizer.normalizeExistingRoot(allowedRoot)
+        guard let normRoot = resolveHomeSubdirectory(relativeHomeSubpath, diagnostics: &diagnostics) else {
+            return
+        }
         walkForSymlinks(
-            currentPath: PathCanonicalizer.normalizeExistingRoot(directory.path),
+            currentPath: normRoot,
             allowedRoot: normRoot,
             depth: 0,
             maxDepth: maxDepth,
@@ -293,15 +383,17 @@ public struct SystemJunkScanner: Sendable {
     // MARK: - Opt-In Xcode DerivedData / Archives
 
     private func scanXcodeDirectory(
-        directory: URL,
+        relativeHomeSubpath: String,
         category: ScanCategory,
         label: String,
         into items: inout [ScanItem],
         diagnostics: inout [ScanDiagnostic],
         seenPaths: inout Set<String>
     ) {
-        guard let children = listDirectory(at: directory, diagnostics: &diagnostics) else { return }
-        let normRoot = PathCanonicalizer.normalizeExistingRoot(directory.path)
+        guard let normRoot = resolveHomeSubdirectory(relativeHomeSubpath, diagnostics: &diagnostics) else {
+            return
+        }
+        guard let children = listDirectory(at: URL(fileURLWithPath: normRoot), diagnostics: &diagnostics) else { return }
 
         for name in children {
             if name == ".DS_Store" || name == "ModuleCache.noindex" { continue }
@@ -310,17 +402,22 @@ public struct SystemJunkScanner: Sendable {
 
             let ageDays: Int
             if case .success(let st) = POSIXInspector.lstatPath(childPath) {
-                ageDays = daysBetween(st.modifiedDate, and: environment.referenceDate)
+                let latestMod = latestModifiedDate(at: childPath, stat: st)
+                ageDays = max(0, daysBetween(latestMod, and: environment.referenceDate))
             } else {
                 ageDays = 0
             }
+
+            let stalenessNote = ageDays >= environment.xcodeStaleAgeDays
+                ? "stale (\(ageDays) days old, >= \(environment.xcodeStaleAgeDays)d threshold)"
+                : "recently active (\(ageDays) days old, < \(environment.xcodeStaleAgeDays)d threshold — review carefully)"
 
             let item = safetyEngine.classifyCandidate(
                 path: childPath,
                 allowedRoot: normRoot,
                 category: category,
                 defaultRisk: .review,
-                reason: "\(label) — last modified \(max(0, ageDays)) days ago",
+                reason: "\(label) — \(stalenessNote)",
                 associatedBundleID: "com.apple.dt.Xcode"
             )
             items.append(item)
@@ -334,8 +431,9 @@ public struct SystemJunkScanner: Sendable {
         diagnostics: inout [ScanDiagnostic],
         seenPaths: inout Set<String>
     ) {
-        let logsURL = environment.userLogsDirectory
-        let normRoot = PathCanonicalizer.normalizeExistingRoot(logsURL.path)
+        guard let normRoot = resolveHomeSubdirectory("Library/Logs", diagnostics: &diagnostics) else {
+            return
+        }
         walkLogs(
             currentPath: normRoot,
             allowedRoot: normRoot,
@@ -382,10 +480,16 @@ public struct SystemJunkScanner: Sendable {
 
                 let ageDays = daysBetween(st.modifiedDate, and: environment.referenceDate)
                 let isOld = ageDays >= environment.staleLogAgeDays
-                let risk: RiskBadge = isOld ? .safe : .review
-                let reason = isOld
-                    ? "Rotated/old log file in Library/Logs (modified \(ageDays) days ago)"
-                    : "Recent log file in Library/Logs (modified \(max(0, ageDays)) days ago); review before removing"
+                // Treat generic `.txt` files inside Library/Logs conservatively as `.review` rather than `.safe`.
+                let risk: RiskBadge = (isOld && ext != "txt") ? .safe : .review
+                let reason: String
+                if ext == "txt" {
+                    reason = "Text file in Library/Logs (modified \(max(0, ageDays)) days ago); review before removing"
+                } else if isOld {
+                    reason = "Rotated/old log file in Library/Logs (modified \(ageDays) days ago)"
+                } else {
+                    reason = "Recent log file in Library/Logs (modified \(max(0, ageDays)) days ago); review before removing"
+                }
 
                 let item = safetyEngine.classifyCandidate(
                     path: childPath,
@@ -407,19 +511,34 @@ public struct SystemJunkScanner: Sendable {
         seenPaths: inout Set<String>
     ) {
         let keptCodes = normalizedPreferredLanguageCodes()
+        let normHome = PathCanonicalizer.normalizeExistingRoot(environment.homeDirectory.path)
 
         for rootURL in environment.languageScanRoots {
-            let normRoot = PathCanonicalizer.normalizeExistingRoot(rootURL.path)
-            walkLanguages(
-                currentPath: normRoot,
-                allowedRoot: normRoot,
-                keptCodes: keptCodes,
-                depth: 0,
-                maxDepth: 5,
-                into: &items,
-                diagnostics: &diagnostics,
-                seenPaths: &seenPaths
-            )
+            switch ScanEnvironment.verifyDirectoryRootNoSymlink(at: rootURL.path, relativeTo: normHome) {
+            case .directory(let normRoot):
+                walkLanguages(
+                    currentPath: normRoot,
+                    allowedRoot: normRoot,
+                    keptCodes: keptCodes,
+                    depth: 0,
+                    maxDepth: 5,
+                    into: &items,
+                    diagnostics: &diagnostics,
+                    seenPaths: &seenPaths
+                )
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to traverse symlinked language scan root (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+            case .permissionDenied(let deniedPath, let detail):
+                diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+            case .missing, .notADirectory:
+                continue
+            }
         }
     }
 
@@ -439,6 +558,9 @@ public struct SystemJunkScanner: Sendable {
         }
 
         for name in children {
+            if Self.skippedLanguageWalkDirectories.contains(name.lowercased()) {
+                continue
+            }
             let childPath = currentPath + "/" + name
             guard case .success(let st) = POSIXInspector.lstatPath(childPath) else { continue }
             guard st.entryType == .directory else { continue }
@@ -498,14 +620,45 @@ public struct SystemJunkScanner: Sendable {
         for pref in environment.preferredLanguages {
             let lower = pref.lowercased()
             codes.insert(lower)
-            if let primary = lower.split(whereSeparator: { $0 == "-" || $0 == "_" }).first {
-                codes.insert(String(primary))
+            if let primarySub = lower.split(whereSeparator: { $0 == "-" || $0 == "_" }).first {
+                let primary = String(primarySub)
+                codes.insert(primary)
+                if let legacyName = Self.legacyLanguageNamesByISO639[primary] {
+                    codes.insert(legacyName)
+                }
+            }
+            for (iso, legacyName) in Self.legacyLanguageNamesByISO639 where lower == legacyName {
+                codes.insert(iso)
             }
         }
         return codes
     }
 
     // MARK: - Helpers
+
+    private func resolveHomeSubdirectory(
+        _ relativePath: String,
+        diagnostics: inout [ScanDiagnostic]
+    ) -> String? {
+        switch environment.safeSubdirectoryPath(relativeToHome: relativePath) {
+        case .directory(let verified):
+            return verified
+        case .missing, .notADirectory:
+            return nil
+        case .symlinkBlocked(let blockedPath, let rawTarget):
+            diagnostics.append(
+                ScanDiagnostic(
+                    path: blockedPath,
+                    severity: .warning,
+                    message: "Refused to traverse symlinked root directory '\(relativePath)' (target: '\(rawTarget ?? "unknown")')"
+                )
+            )
+            return nil
+        case .permissionDenied(let deniedPath, let detail):
+            diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+            return nil
+        }
+    }
 
     private func listDirectory(at url: URL, diagnostics: inout [ScanDiagnostic]) -> [String]? {
         let fm = FileManager.default

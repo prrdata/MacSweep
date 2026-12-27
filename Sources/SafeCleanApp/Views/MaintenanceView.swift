@@ -37,6 +37,7 @@ struct MaintenanceView: View {
                                 MaintenanceTaskRow(
                                     task: task,
                                     isRunning: viewModel.runningMaintenanceTaskID == task.id,
+                                    isDisabled: viewModel.runningMaintenanceTaskID != nil,
                                     onAction: { viewModel.runMaintenanceTask(task) }
                                 )
                                 if task.id != userTasks.last?.id {
@@ -55,6 +56,7 @@ struct MaintenanceView: View {
                                 MaintenanceTaskRow(
                                     task: task,
                                     isRunning: false,
+                                    isDisabled: false,
                                     onAction: { viewModel.runMaintenanceTask(task) }
                                 )
                                 if task.id != adminTasks.last?.id {
@@ -160,6 +162,7 @@ struct MaintenanceView: View {
 private struct MaintenanceTaskRow: View {
     let task: MaintenanceTask
     let isRunning: Bool
+    let isDisabled: Bool
     let onAction: () -> Void
 
     var body: some View {
@@ -206,7 +209,7 @@ private struct MaintenanceTaskRow: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isRunning)
+            .disabled(isRunning || isDisabled)
             .padding(.top, 2)
         }
     }

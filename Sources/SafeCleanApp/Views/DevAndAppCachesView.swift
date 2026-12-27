@@ -44,7 +44,7 @@ struct DevAndAppCachesView: View {
             headerBar
             Divider()
 
-            if viewModel.snapshot == nil {
+            if !viewModel.scannedSections.contains(.devAndAppCaches) {
                 ContentUnavailableView {
                     Label("Developer & App Caches", systemImage: "hammer.circle")
                 } description: {
@@ -107,7 +107,7 @@ struct DevAndAppCachesView: View {
                 )
                 Spacer()
                 CalmBadge(text: "Running apps locked", systemImage: "lock.fill", tint: CalmTheme.safe)
-                if viewModel.snapshot != nil && !combinedItems.isEmpty {
+                if viewModel.scannedSections.contains(.devAndAppCaches) && !combinedItems.isEmpty {
                     CalmBadge(text: formattedBytes(selectableCacheBytes), tint: CalmTheme.muted)
                 }
                 Button("Scan Caches") {
@@ -125,6 +125,7 @@ struct DevAndAppCachesView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 340)
+                .accessibilityLabel("Cache category filter")
 
                 TextField("Search tool, app, or path", text: $searchText)
                     .textFieldStyle(.roundedBorder)
@@ -137,7 +138,7 @@ struct DevAndAppCachesView: View {
                 Button("Clear") {
                     viewModel.clearSelection()
                 }
-                .disabled(viewModel.selectedItemIDs.isEmpty)
+                .disabled(viewModel.selectedItems.isEmpty)
             }
         }
         .padding(.horizontal, 16)

@@ -30,7 +30,7 @@ struct DuplicatesView: View {
             VolumeTargetPickerBar(viewModel: viewModel, section: .duplicates)
             Divider()
 
-            if groups.isEmpty && (viewModel.snapshot?.duplicates.scannedFileCount ?? 0) == 0 {
+            if groups.isEmpty && !viewModel.scannedSections.contains(.duplicates) {
                 ContentUnavailableView {
                     Label(
                         viewModel.activeExternalVolume.map { "Find Exact Duplicates on \($0.name)" }
@@ -54,13 +54,14 @@ struct DuplicatesView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CalmTheme.canvas)
             } else if groups.isEmpty {
+                let minMB = Int(min(max(viewModel.duplicateMinMB.isFinite ? viewModel.duplicateMinMB : 1, 1), 1_048_576))
                 ContentUnavailableView(
                     "No Exact Duplicates Found",
                     systemImage: "checkmark.circle",
                     description: Text(
                         viewModel.activeExternalVolume.map {
-                            "No files >= \(Int(viewModel.duplicateMinMB)) MB on \($0.name) shared identical SHA-256 digests."
-                        } ?? "No files >= \(Int(viewModel.duplicateMinMB)) MB shared identical SHA-256 digests."
+                            "No files >= \(minMB) MB on \($0.name) shared identical SHA-256 digests."
+                        } ?? "No files >= \(minMB) MB shared identical SHA-256 digests."
                     )
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -181,6 +182,10 @@ struct DuplicatesView: View {
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                         .frame(width: 58)
+                        .accessibilityLabel("Minimum duplicate size in megabytes")
+                        .onChange(of: viewModel.duplicateMinMB) { _, _ in
+                            viewModel.persistPreferences()
+                        }
                 }
 
                 Button("Scan Duplicates") {
@@ -202,7 +207,7 @@ struct DuplicatesView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(viewModel.selectedItemIDs.isEmpty)
+                .disabled(viewModel.selectedItems.isEmpty)
             }
         }
         .padding(.horizontal, 20)

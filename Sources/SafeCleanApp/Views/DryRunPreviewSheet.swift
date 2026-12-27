@@ -176,6 +176,9 @@ struct DryRunPreviewSheet: View {
             .background(CalmTheme.surface)
         }
         .tint(CalmTheme.accent)
+        .onDisappear {
+            viewModel.activePreviewItems = []
+        }
     }
 
     @ViewBuilder

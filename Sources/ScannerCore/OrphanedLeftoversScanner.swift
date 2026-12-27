@@ -1,5 +1,8 @@
 import Foundation
 import SafetyCore
+#if canImport(AppKit)
+import AppKit
+#endif
 
 public struct OrphanedLeftoversScanResult: Sendable, Equatable {
     public let items: [ScanItem]
@@ -65,9 +68,25 @@ public struct OrphanedLeftoversScanner: Sendable {
 
         for target in searchTargets {
             try Task.checkCancellation()
-            let dirURL = environment.userLibraryDirectory.appendingPathComponent(target.subpath)
-            guard FileManager.default.fileExists(atPath: dirURL.path) else { continue }
-            let normRoot = PathCanonicalizer.normalizeExistingRoot(dirURL.path)
+            let normRoot: String
+            switch environment.safeSubdirectoryPath(relativeToHome: "Library/" + target.subpath) {
+            case .directory(let verified):
+                normRoot = verified
+            case .symlinkBlocked(let blockedPath, let rawTarget):
+                diagnostics.append(
+                    ScanDiagnostic(
+                        path: blockedPath,
+                        severity: .warning,
+                        message: "Refused to traverse symlinked Library/\(target.subpath) (target: '\(rawTarget ?? "unknown")')"
+                    )
+                )
+                continue
+            case .permissionDenied(let deniedPath, let detail):
+                diagnostics.append(ScanDiagnostic(path: deniedPath, severity: .permissionDenied, message: detail))
+                continue
+            case .missing, .notADirectory:
+                continue
+            }
 
             let entries: [String]
             do {
@@ -108,11 +127,26 @@ public struct OrphanedLeftoversScanner: Sendable {
                     continue
                 }
 
+                #if canImport(AppKit)
+                // On live macOS scans, verify with LaunchServices so apps installed in non-standard
+                // locations (e.g. Homebrew Caskroom, ~/Desktop, external volumes) are never misclassified as orphaned.
+                if environment.queryLiveSystemCommands,
+                   NSWorkspace.shared.urlForApplication(withBundleIdentifier: candidateBundleID) != nil
+                {
+                    continue
+                }
+                #endif
+
                 let fullPath = normRoot + "/" + entry
                 guard seen.insert(fullPath).inserted else { continue }
                 guard case .success(let st) = POSIXInspector.lstatPath(fullPath) else { continue }
 
-                let ageDays = max(0, Int(environment.referenceDate.timeIntervalSince(st.modifiedDate) / 86_400.0))
+                let latestMod = latestModifiedDateForCandidate(
+                    at: fullPath,
+                    stat: st,
+                    isContainer: target.subpath == "Containers"
+                )
+                let ageDays = max(0, Int(environment.referenceDate.timeIntervalSince(latestMod) / 86_400.0))
                 guard ageDays >= environment.orphanMinAgeDays else { continue }
 
                 let item = safetyEngine.classifyCandidate(
@@ -133,25 +167,139 @@ public struct OrphanedLeftoversScanner: Sendable {
 
     private func collectInstalledAppIdentifiers() -> Set<String> {
         var ids: Set<String> = []
-        var dirs = environment.applicationDirectories
-        let sysApps = URL(fileURLWithPath: "/System/Applications")
-        // Only check /System/Applications when scanning a real live environment (not synthetic temp roots).
-        if environment.applicationDirectories.contains(where: { $0.path == "/Applications" }) {
-            dirs.append(sysApps)
+        let isLiveApps = environment.applicationDirectories.contains(where: { $0.path == "/Applications" })
+
+        var appRoots = environment.applicationDirectories
+        if isLiveApps {
+            appRoots.append(URL(fileURLWithPath: "/System/Applications"))
         }
 
-        for dir in dirs {
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { continue }
-            for name in names where name.hasSuffix(".app") {
-                let infoPath = dir.appendingPathComponent(name).appendingPathComponent("Contents/Info.plist").path
-                if let data = FileManager.default.contents(atPath: infoPath),
-                   let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-                   let bid = plist["CFBundleIdentifier"] as? String {
-                    ids.insert(bid.lowercased())
+        for dir in appRoots {
+            collectBundleIDsRecursively(in: dir.path, depth: 0, maxDepth: 3, into: &ids)
+        }
+
+        // Also inspect PreferencePanes (`~/Library/PreferencePanes` and live `/Library/PreferencePanes`).
+        var prefPaneDirs: [String] = [
+            environment.userLibraryDirectory.appendingPathComponent("PreferencePanes").path,
+        ]
+        if isLiveApps {
+            prefPaneDirs.append("/Library/PreferencePanes")
+        }
+        for paneDir in prefPaneDirs {
+            guard case .success(let entries) = FastDirectoryWalker.listDirectory(at: paneDir) else { continue }
+            for entry in entries where entry.entryType == .directory && entry.name.lowercased().hasSuffix(".prefpane") {
+                if let bid = readBundleIdentifier(at: paneDir + "/" + entry.name) {
+                    ids.insert(bid)
                 }
             }
         }
+
         return ids
+    }
+
+    /// Walks application roots up to `maxDepth` (catching `/Applications/Utilities`, JetBrains, Setapp, Adobe subfolders)
+    /// without following symlinks, and extracts bundle IDs from both top-level `.app` bundles and embedded helpers.
+    private func collectBundleIDsRecursively(
+        in dirPath: String,
+        depth: Int,
+        maxDepth: Int,
+        into ids: inout Set<String>
+    ) {
+        guard depth < maxDepth else { return }
+        guard case .success(let entries) = FastDirectoryWalker.listDirectory(at: dirPath) else { return }
+
+        for entry in entries where entry.entryType == .directory && !entry.name.hasPrefix(".") {
+            let childPath = dirPath + "/" + entry.name
+            if entry.name.hasSuffix(".app") {
+                if let bid = readBundleIdentifier(at: childPath) {
+                    ids.insert(bid)
+                }
+                collectEmbeddedBundleIDs(inAppBundle: childPath, into: &ids)
+            } else {
+                collectBundleIDsRecursively(in: childPath, depth: depth + 1, maxDepth: maxDepth, into: &ids)
+            }
+        }
+    }
+
+    private func collectEmbeddedBundleIDs(inAppBundle appPath: String, into ids: inout Set<String>) {
+        let embeddedContainers: [(relDir: String, suffix: String)] = [
+            ("Contents/Library/LoginItems", ".app"),
+            ("Contents/Applications", ".app"),
+            ("Contents/PlugIns", ".appex"),
+            ("Contents/XPCServices", ".xpc"),
+        ]
+        for container in embeddedContainers {
+            let containerPath = appPath + "/" + container.relDir
+            guard case .success(let entries) = FastDirectoryWalker.listDirectory(at: containerPath) else { continue }
+            for entry in entries where entry.entryType == .directory && entry.name.lowercased().hasSuffix(container.suffix) {
+                if let bid = readBundleIdentifier(at: containerPath + "/" + entry.name) {
+                    ids.insert(bid)
+                }
+            }
+        }
+    }
+
+    private func readBundleIdentifier(at bundlePath: String) -> String? {
+        let infoPath = bundlePath + "/Contents/Info.plist"
+        guard let data = SafeFileReader.readRegularFile(at: infoPath),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let bid = plist["CFBundleIdentifier"] as? String,
+              !bid.isEmpty
+        else {
+            return nil
+        }
+        return bid.lowercased()
+    }
+
+    /// Computes latest modification timestamp for a leftover candidate, inspecting deeper inside
+    /// `Containers/<id>/Data` (up to depth 2) so active sandboxed apps are never misclassified as stale.
+    private func latestModifiedDateForCandidate(
+        at path: String,
+        stat: POSIXStatInfo,
+        isContainer: Bool
+    ) -> Date {
+        var latest = stat.modifiedDate
+        guard stat.entryType == .directory else { return latest }
+
+        if case .success(let topEntries) = FastDirectoryWalker.listDirectory(at: path) {
+            for entry in topEntries.prefix(64) {
+                if entry.modifiedDate > latest {
+                    latest = entry.modifiedDate
+                }
+            }
+        }
+
+        if isContainer {
+            let dataPath = path + "/Data"
+            if case .success(let dataStat) = POSIXInspector.lstatPath(dataPath),
+               dataStat.entryType == .directory
+            {
+                if dataStat.modifiedDate > latest {
+                    latest = dataStat.modifiedDate
+                }
+                scanDirectoryMtime(at: dataPath, depth: 0, maxDepth: 2, latest: &latest)
+            }
+        }
+
+        return latest
+    }
+
+    private func scanDirectoryMtime(at dirPath: String, depth: Int, maxDepth: Int, latest: inout Date) {
+        guard depth < maxDepth else { return }
+        guard case .success(let entries) = FastDirectoryWalker.listDirectory(at: dirPath) else { return }
+        for entry in entries.prefix(48) {
+            if entry.modifiedDate > latest {
+                latest = entry.modifiedDate
+            }
+            if entry.entryType == .directory && !entry.name.hasPrefix(".") {
+                scanDirectoryMtime(
+                    at: dirPath + "/" + entry.name,
+                    depth: depth + 1,
+                    maxDepth: maxDepth,
+                    latest: &latest
+                )
+            }
+        }
     }
 
     private func isReverseDNSBundleID(_ value: String) -> Bool {

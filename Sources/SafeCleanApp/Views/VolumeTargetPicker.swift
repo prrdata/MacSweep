@@ -71,7 +71,7 @@ struct VolumeTargetPickerBar: View {
                 }
                 .controlSize(.small)
                 .fixedSize()
-                .disabled(isSandboxDemo || viewModel.isScanning)
+                .disabled(isSandboxDemo || viewModel.isScanning || viewModel.isExecuting)
                 .accessibilityLabel("Scan location")
 
                 if isSandboxDemo {
@@ -153,6 +153,7 @@ struct VolumeTargetPickerBar: View {
         }
         .buttonStyle(.borderless)
         .controlSize(.small)
+        .disabled(viewModel.isScanning || viewModel.isExecuting)
         .help("Refresh mounted external drives")
         .accessibilityLabel("Refresh mounted external drives")
     }

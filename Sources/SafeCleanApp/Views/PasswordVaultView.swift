@@ -3,6 +3,7 @@ import VaultCore
 
 struct PasswordVaultView: View {
     @Bindable var vaultVM: VaultViewModel
+    var onPreferencesChanged: () -> Void = {}
     @State private var filter: VaultFilter = .all
     @State private var searchText: String = ""
     @State private var revealPassword: Bool = false
@@ -53,6 +54,17 @@ struct PasswordVaultView: View {
             }
         }
         .background(CalmTheme.canvas)
+        .onChange(of: vaultVM.isUnlocked) { _, unlocked in
+            if !unlocked {
+                showAddItemSheet = false
+                editingItem = nil
+                showChangeMasterPasswordSheet = false
+                itemPendingDelete = nil
+                revealPassword = false
+                showHistory = false
+                searchText = ""
+            }
+        }
         .onChange(of: vaultVM.selectedItemID) { _, _ in
             revealPassword = false
             showHistory = false
@@ -82,6 +94,7 @@ struct PasswordVaultView: View {
                 vaultVM.deleteItem(target)
                 itemPendingDelete = nil
             }
+            .disabled(vaultVM.isBusy)
             Button("Cancel", role: .cancel) {
                 itemPendingDelete = nil
             }
@@ -350,7 +363,10 @@ struct PasswordVaultView: View {
                                         RoundedRectangle(cornerRadius: 9, style: .continuous)
                                             .strokeBorder(CalmTheme.border, lineWidth: 0.75)
                                     )
-                                    .onSubmit { vaultVM.unlockWithMasterPassword() }
+                                    .onSubmit {
+                                        guard !vaultVM.isBusy, !vaultVM.masterPasswordInput.isEmpty else { return }
+                                        vaultVM.unlockWithMasterPassword()
+                                    }
 
                                 if vaultVM.biometricsAvailable {
                                     Button("Unlock") {
@@ -372,7 +388,7 @@ struct PasswordVaultView: View {
 
                             DisclosureGroup("Secret Key Override (Optional)") {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    TextField("MS1-XXXXXX-...", text: $vaultVM.secretKeyOverrideInput)
+                                    SecureField("MS1-XXXXXX-...", text: $vaultVM.secretKeyOverrideInput)
                                         .textFieldStyle(.plain)
                                         .font(CalmTheme.Typography.mono)
                                         .padding(.horizontal, 10)
@@ -383,9 +399,8 @@ struct PasswordVaultView: View {
                                                 .strokeBorder(CalmTheme.border, lineWidth: 0.75)
                                         )
                                         .onSubmit {
-                                            if !vaultVM.masterPasswordInput.isEmpty && !vaultVM.isBusy {
-                                                vaultVM.unlockWithMasterPassword()
-                                            }
+                                            guard !vaultVM.isBusy, !vaultVM.masterPasswordInput.isEmpty else { return }
+                                            vaultVM.unlockWithMasterPassword()
                                         }
                                     Text("Only needed if restoring or unlocking from a backup without Keychain access.")
                                         .font(CalmTheme.Typography.caption)
@@ -416,6 +431,7 @@ struct PasswordVaultView: View {
                             .buttonStyle(.plain)
                             .font(CalmTheme.Typography.caption)
                             .foregroundStyle(CalmTheme.accent)
+                            .disabled(vaultVM.isBusy)
                         }
                     }
                 }
@@ -496,6 +512,7 @@ struct PasswordVaultView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(CalmTheme.accent)
                 .controlSize(.small)
+                .disabled(vaultVM.isBusy)
 
                 Button("Dismiss") {
                     vaultVM.newlyCreatedSecretKey = nil
@@ -525,6 +542,7 @@ struct PasswordVaultView: View {
             .buttonStyle(.borderedProminent)
             .tint(CalmTheme.caution)
             .controlSize(.small)
+            .disabled(vaultVM.isBusy)
 
             Button("Keep") {
                 vaultVM.pendingImportedCSVURL = nil
@@ -555,6 +573,7 @@ struct PasswordVaultView: View {
             .buttonStyle(.borderedProminent)
             .tint(CalmTheme.accent)
             .controlSize(.regular)
+            .disabled(vaultVM.isBusy)
 
             Button {
                 vaultVM.presentCSVImportPanel()
@@ -563,6 +582,7 @@ struct PasswordVaultView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.regular)
+            .disabled(vaultVM.isBusy)
 
             Menu {
                 Button {
@@ -694,6 +714,9 @@ struct PasswordVaultView: View {
                 .font(CalmTheme.Typography.caption)
                 .foregroundStyle(.secondary)
                 .help("Opt-in: sends ONLY the first 5 hex characters of SHA-1 with Add-Padding: true to Have I Been Pwned. Passwords never leave your Mac.")
+                .onChange(of: vaultVM.allowOnlineKAnonymity) { _, _ in
+                    onPreferencesChanged()
+                }
 
             Button {
                 Task { await vaultVM.runWatchtowerAudit() }
@@ -874,12 +897,14 @@ struct PasswordVaultView: View {
                             .buttonStyle(.borderedProminent)
                             .tint(CalmTheme.accent)
                             .controlSize(.small)
+                            .disabled(vaultVM.isBusy)
 
                             Button("Load Sample Demo Logins") {
                                 vaultVM.loadSampleDemoCredentials()
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(vaultVM.isBusy)
                         }
                         .padding(.top, 4)
                     } else {
@@ -903,6 +928,7 @@ struct PasswordVaultView: View {
                                 item: item,
                                 audit: audit,
                                 isSelected: vaultVM.selectedItemID == item.id,
+                                isBusy: vaultVM.isBusy,
                                 onSelect: { vaultVM.selectedItemID = item.id },
                                 onCopyPassword: { vaultVM.copySecretConcealed(item.password, label: "Password") },
                                 onCopyUsername: { vaultVM.copySecretConcealed(item.username, label: "Username") },
@@ -964,6 +990,7 @@ struct PasswordVaultView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.regular)
+                            .disabled(vaultVM.isBusy)
 
                             Button(role: .destructive) {
                                 itemPendingDelete = selected
@@ -972,6 +999,7 @@ struct PasswordVaultView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.regular)
+                            .disabled(vaultVM.isBusy)
                             .help("Delete login from vault")
                             .accessibilityLabel("Delete login")
                         }
@@ -1017,6 +1045,7 @@ struct PasswordVaultView: View {
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
+                                    .accessibilityLabel(revealPassword ? "Hide password" : "Reveal password")
 
                                     Button("Copy") {
                                         vaultVM.copySecretConcealed(selected.password, label: "Password")
@@ -1370,6 +1399,7 @@ private struct VaultLoginRow: View {
     let item: VaultItem
     let audit: WatchtowerItemAudit?
     let isSelected: Bool
+    let isBusy: Bool
     let onSelect: () -> Void
     let onCopyPassword: () -> Void
     let onCopyUsername: () -> Void
@@ -1390,60 +1420,63 @@ private struct VaultLoginRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            LoginMonogramBadge(
-                title: item.title,
-                domain: item.normalizedDomain,
-                size: 30,
-                tint: iconTint
-            )
+        Button(action: onSelect) {
+            HStack(spacing: 10) {
+                LoginMonogramBadge(
+                    title: item.title,
+                    domain: item.normalizedDomain,
+                    size: 30,
+                    tint: iconTint
+                )
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.title)
-                    .font(CalmTheme.Typography.rowTitle)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                if !secondaryLabel.isEmpty {
-                    Text(secondaryLabel)
-                        .font(CalmTheme.Typography.caption)
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title)
+                        .font(CalmTheme.Typography.rowTitle)
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
+                    if !secondaryLabel.isEmpty {
+                        Text(secondaryLabel)
+                            .font(CalmTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                if audit?.isCompromised == true {
+                    CalmBadge(text: "Compromised", tint: CalmTheme.alert)
+                } else if audit?.findings.contains(.reusedPassword) == true {
+                    CalmBadge(text: "Reused", tint: CalmTheme.caution)
+                } else if audit?.findings.contains(.weakPassword) == true {
+                    CalmBadge(text: "Weak", tint: CalmTheme.caution)
+                } else if audit?.findings.contains(.insecureHTTP) == true || audit?.findings.contains(.stalePassword) == true {
+                    Circle()
+                        .fill(CalmTheme.caution)
+                        .frame(width: 7, height: 7)
+                        .help("Watchtower notice")
+                } else if item.rotationStatus == .rotated {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(CalmTheme.safe)
+                        .help("Password rotated")
                 }
             }
-
-            Spacer(minLength: 6)
-
-            if audit?.isCompromised == true {
-                CalmBadge(text: "Compromised", tint: CalmTheme.alert)
-            } else if audit?.findings.contains(.reusedPassword) == true {
-                CalmBadge(text: "Reused", tint: CalmTheme.caution)
-            } else if audit?.findings.contains(.weakPassword) == true {
-                CalmBadge(text: "Weak", tint: CalmTheme.caution)
-            } else if audit?.findings.contains(.insecureHTTP) == true || audit?.findings.contains(.stalePassword) == true {
-                Circle()
-                    .fill(CalmTheme.caution)
-                    .frame(width: 7, height: 7)
-                    .help("Watchtower notice")
-            } else if item.rotationStatus == .rotated {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(CalmTheme.safe)
-                    .help("Password rotated")
-            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isSelected ? CalmTheme.accent.opacity(0.12) : (isHovered ? Color.primary.opacity(0.04) : .clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(isSelected ? CalmTheme.accent.opacity(0.24) : .clear, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(isSelected ? CalmTheme.accent.opacity(0.12) : (isHovered ? Color.primary.opacity(0.04) : .clear))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(isSelected ? CalmTheme.accent.opacity(0.24) : .clear, lineWidth: 0.75)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .onTapGesture(perform: onSelect)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .contextMenu {
             Button("Copy Password (30s Concealed)", action: onCopyPassword)
@@ -1452,7 +1485,9 @@ private struct VaultLoginRow: View {
             }
             Divider()
             Button("Edit Login…", action: onEdit)
+                .disabled(isBusy)
             Button("Delete Login…", role: .destructive, action: onDelete)
+                .disabled(isBusy)
         }
     }
 }
@@ -1668,6 +1703,7 @@ private struct AddVaultItemSheet: View {
                             }
                             .buttonStyle(.plain)
                             .help(showPassword ? "Hide password" : "Reveal password")
+                            .accessibilityLabel(showPassword ? "Hide password" : "Reveal password")
 
                             Button("Generate") {
                                 if let pw = try? PasswordGenerator.generatePassword() {
@@ -1702,7 +1738,16 @@ private struct AddVaultItemSheet: View {
                 }
             }
 
+            if let err = vaultVM.errorMessage {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(CalmTheme.Typography.caption)
+                    .foregroundStyle(CalmTheme.alert)
+            }
+
             HStack {
+                if vaultVM.isBusy {
+                    ProgressView().controlSize(.small)
+                }
                 Spacer()
                 Button("Cancel") { isPresented = false }
                     .buttonStyle(.bordered)
@@ -1715,17 +1760,30 @@ private struct AddVaultItemSheet: View {
                         password: password,
                         notes: notes,
                         otpAuthURI: otp
-                    )
-                    isPresented = false
+                    ) {
+                        isPresented = false
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(CalmTheme.accent)
-                .disabled(password.isEmpty)
+                .disabled(password.isEmpty || vaultVM.isBusy)
             }
         }
         .padding(22)
         .frame(width: 480)
         .background(CalmTheme.canvas)
+        .onAppear {
+            vaultVM.errorMessage = nil
+        }
+        .onDisappear {
+            title = ""
+            url = "https://"
+            username = ""
+            password = ""
+            showPassword = false
+            notes = ""
+            otp = ""
+        }
     }
 }
 
@@ -1766,6 +1824,12 @@ private struct RSARecoveryExportSheet: View {
                 }
             }
 
+            if let err = vaultVM.errorMessage {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(CalmTheme.Typography.caption)
+                    .foregroundStyle(CalmTheme.alert)
+            }
+
             HStack(spacing: 8) {
                 if vaultVM.rsaRecoveryEnvelopeJSON != nil {
                     Button {
@@ -1796,6 +1860,10 @@ private struct RSARecoveryExportSheet: View {
         .padding(22)
         .frame(width: 640)
         .background(CalmTheme.canvas)
+        .onDisappear {
+            vaultVM.rsaRecoveryPrivateKeyPEM = nil
+            vaultVM.rsaRecoveryEnvelopeJSON = nil
+        }
     }
 }
 
@@ -1828,6 +1896,7 @@ private struct RSARecoveryRestoreSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(vaultVM.isBusy)
                 }
                 .padding(.horizontal, 4)
 
@@ -1841,6 +1910,7 @@ private struct RSARecoveryRestoreSheet: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(CalmTheme.border, lineWidth: 0.75)
                     )
+                    .accessibilityLabel("Recovery Envelope JSON")
             }
 
             VStack(alignment: .leading, spacing: 7) {
@@ -1859,6 +1929,7 @@ private struct RSARecoveryRestoreSheet: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(CalmTheme.border, lineWidth: 0.75)
                     )
+                    .accessibilityLabel("RSA-4096 Private Key PEM")
             }
 
             CalmCard(padding: 0) {
@@ -1877,6 +1948,12 @@ private struct RSARecoveryRestoreSheet: View {
                 }
             }
 
+            if let err = vaultVM.errorMessage {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(CalmTheme.Typography.caption)
+                    .foregroundStyle(CalmTheme.alert)
+            }
+
             HStack {
                 if vaultVM.isBusy {
                     ProgressView().controlSize(.small)
@@ -1890,7 +1967,9 @@ private struct RSARecoveryRestoreSheet: View {
                         envelopeJSON: envelopeJSON,
                         privateKeyPEM: privateKeyPEM,
                         newMasterPassword: newPassword
-                    )
+                    ) {
+                        vaultVM.showRSARestoreSheet = false
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(CalmTheme.accent)
@@ -1900,6 +1979,14 @@ private struct RSARecoveryRestoreSheet: View {
         .padding(22)
         .frame(width: 620)
         .background(CalmTheme.canvas)
+        .onAppear {
+            vaultVM.errorMessage = nil
+        }
+        .onDisappear {
+            envelopeJSON = ""
+            privateKeyPEM = ""
+            newPassword = ""
+        }
     }
 }
 
@@ -1969,7 +2056,16 @@ private struct EditVaultItemSheet: View {
                 }
             }
 
+            if let err = vaultVM.errorMessage {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(CalmTheme.Typography.caption)
+                    .foregroundStyle(CalmTheme.alert)
+            }
+
             HStack {
+                if vaultVM.isBusy {
+                    ProgressView().controlSize(.small)
+                }
                 Spacer()
                 Button("Cancel") { onDismiss() }
                     .buttonStyle(.bordered)
@@ -1982,16 +2078,28 @@ private struct EditVaultItemSheet: View {
                         username: username,
                         notes: notes,
                         otpAuthURI: otp
-                    )
-                    onDismiss()
+                    ) {
+                        onDismiss()
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(CalmTheme.accent)
+                .disabled(vaultVM.isBusy)
             }
         }
         .padding(22)
         .frame(width: 480)
         .background(CalmTheme.canvas)
+        .onAppear {
+            vaultVM.errorMessage = nil
+        }
+        .onDisappear {
+            title = ""
+            url = ""
+            username = ""
+            notes = ""
+            otp = ""
+        }
     }
 }
 
@@ -2042,8 +2150,8 @@ private struct ChangeMasterPasswordSheet: View {
                 }
             }
 
-            if let localError {
-                Label(localError, systemImage: "exclamationmark.triangle.fill")
+            if let displayedError = localError ?? vaultVM.errorMessage {
+                Label(displayedError, systemImage: "exclamationmark.triangle.fill")
                     .font(CalmTheme.Typography.caption)
                     .foregroundStyle(CalmTheme.alert)
             }
@@ -2074,5 +2182,14 @@ private struct ChangeMasterPasswordSheet: View {
         .padding(22)
         .frame(width: 480)
         .background(CalmTheme.canvas)
+        .onAppear {
+            vaultVM.errorMessage = nil
+        }
+        .onDisappear {
+            currentPassword = ""
+            newPassword = ""
+            confirmNew = ""
+            localError = nil
+        }
     }
 }

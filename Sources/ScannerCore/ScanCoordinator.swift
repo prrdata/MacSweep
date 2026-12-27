@@ -52,17 +52,54 @@ public struct FullScanSnapshot: Sendable, Equatable {
             + securityAudit.diagnostics
     }
 
+    /// Total selectable junk bytes across cleanup modules with overlapping/ancestor paths deduplicated
+    /// so shared roots (e.g. `Library/Caches/Homebrew` or `Library/Caches/Google` + sub-caches) are never double-counted.
     public var selectableJunkBytes: UInt64 {
-        let junk = systemJunk.items.filter(\.isSelectableForTrash).reduce(0) { $0 + $1.sizeBytes }
-        let dev = developerCaches.totalSelectableBytes
-        let appCaches = appSafeCaches.totalSelectableBytes
-        let heavy = heavyStorage.totalSelectableBytes
-        let orphans = orphanedLeftovers.totalSelectableBytes
-        return junk + dev + appCaches + heavy + orphans
+        let candidates: [ScanItem] = (
+            systemJunk.items
+            + developerCaches.items
+            + appSafeCaches.items
+            + heavyStorage.items
+            + orphanedLeftovers.items
+        ).filter(\.isSelectableForTrash)
+
+        var maxSizeByKey: [String: UInt64] = [:]
+        for item in candidates {
+            let key = PathCanonicalizer.canonicalCompareKey(item.path)
+            if let existing = maxSizeByKey[key] {
+                if item.sizeBytes > existing {
+                    maxSizeByKey[key] = item.sizeBytes
+                }
+            } else {
+                maxSizeByKey[key] = item.sizeBytes
+            }
+        }
+
+        // Sort shortest canonical paths first so ancestor directories always precede descendants.
+        let ordered = maxSizeByKey.sorted { lhs, rhs in
+            if lhs.key.count != rhs.key.count { return lhs.key.count < rhs.key.count }
+            return lhs.key < rhs.key
+        }
+
+        var acceptedAncestors: [String] = []
+        var total: UInt64 = 0
+        for (key, size) in ordered {
+            let coveredByAncestor = acceptedAncestors.contains { ancestor in
+                key == ancestor || key.hasPrefix(ancestor + "/")
+            }
+            if coveredByAncestor { continue }
+            acceptedAncestors.append(key)
+            let (sum, overflow) = total.addingReportingOverflow(size)
+            total = overflow ? UInt64.max : sum
+        }
+        return total
     }
 
     public var totalReclaimableEstimateBytes: UInt64 {
-        selectableJunkBytes + duplicates.totalReclaimableBytes + similarPhotos.totalReclaimableBytes
+        let (a, overflow1) = selectableJunkBytes.addingReportingOverflow(duplicates.totalReclaimableBytes)
+        let first = overflow1 ? UInt64.max : a
+        let (b, overflow2) = first.addingReportingOverflow(similarPhotos.totalReclaimableBytes)
+        return overflow2 ? UInt64.max : b
     }
 
     public var protectedItemCount: Int {
@@ -119,38 +156,46 @@ public struct FullScanSnapshot: Sendable, Equatable {
         self.securityAudit = securityAudit
     }
 
-    /// Returns a patched snapshot with trashed paths removed immediately (no expensive full-disk rescan needed).
+    /// Returns a patched snapshot with trashed paths (and any children inside trashed directories)
+    /// removed immediately using canonical containment (no expensive full-disk rescan needed).
     public func removingTrashedPaths(_ trashedPaths: Set<String>) -> FullScanSnapshot {
         guard !trashedPaths.isEmpty else { return self }
         var copy = self
 
+        let trashedList = Array(trashedPaths).filter { !$0.isEmpty }
+        func isTrashed(_ path: String) -> Bool {
+            trashedList.contains { trashed in
+                PathCanonicalizer.isEqualOrInside(path: path, prefix: trashed)
+            }
+        }
+
         copy.systemJunk = SystemJunkScanResult(
-            items: systemJunk.items.filter { !trashedPaths.contains($0.path) },
+            items: systemJunk.items.filter { !isTrashed($0.path) },
             diagnostics: systemJunk.diagnostics
         )
         copy.developerCaches = DeveloperCacheScanResult(
-            items: developerCaches.items.filter { !trashedPaths.contains($0.path) },
+            items: developerCaches.items.filter { !isTrashed($0.path) },
             diagnostics: developerCaches.diagnostics
         )
         copy.appSafeCaches = AppSafeCacheScanResult(
-            items: appSafeCaches.items.filter { !trashedPaths.contains($0.path) },
+            items: appSafeCaches.items.filter { !isTrashed($0.path) },
             diagnostics: appSafeCaches.diagnostics
         )
         copy.heavyStorage = HeavyStorageScanResult(
-            items: heavyStorage.items.filter { !trashedPaths.contains($0.path) },
+            items: heavyStorage.items.filter { !isTrashed($0.path) },
             localSnapshots: heavyStorage.localSnapshots,
             diagnostics: heavyStorage.diagnostics
         )
         copy.orphanedLeftovers = OrphanedLeftoversScanResult(
-            items: orphanedLeftovers.items.filter { !trashedPaths.contains($0.path) },
+            items: orphanedLeftovers.items.filter { !isTrashed($0.path) },
             diagnostics: orphanedLeftovers.diagnostics
         )
         copy.appUninstaller = AppUninstallerScanResult(
             apps: appUninstaller.apps.compactMap { group in
-                if trashedPaths.contains(group.appItem.path) {
+                if isTrashed(group.appItem.path) {
                     return nil
                 }
-                let remainingAssoc = group.associatedItems.filter { !trashedPaths.contains($0.path) }
+                let remainingAssoc = group.associatedItems.filter { !isTrashed($0.path) }
                 return InstalledAppGroup(
                     displayName: group.displayName,
                     bundleIdentifier: group.bundleIdentifier,
@@ -163,9 +208,15 @@ public struct FullScanSnapshot: Sendable, Equatable {
             },
             diagnostics: appUninstaller.diagnostics
         )
+        copy.largeOldFiles = LargeOldIndexResult(
+            items: largeOldFiles.items.filter { !isTrashed($0.path) },
+            diagnostics: largeOldFiles.diagnostics,
+            scannedFileCount: largeOldFiles.scannedFileCount,
+            excludedCount: largeOldFiles.excludedCount
+        )
         copy.duplicates = DuplicateScanResult(
             groups: duplicates.groups.compactMap { group in
-                let remaining = group.items.filter { !trashedPaths.contains($0.path) }
+                let remaining = group.items.filter { !isTrashed($0.path) }
                 guard remaining.count >= 2 else { return nil }
                 return DuplicateGroup(sha256: group.sha256, fileSizeBytes: group.fileSizeBytes, items: remaining)
             },
@@ -174,21 +225,40 @@ public struct FullScanSnapshot: Sendable, Equatable {
         )
         copy.similarPhotos = SimilarPhotoScanResult(
             groups: similarPhotos.groups.compactMap { group in
-                let remaining = group.photos.filter { !trashedPaths.contains($0.scanItem.path) }
+                var remaining = group.photos.filter { !isTrashed($0.scanItem.path) }
                 guard remaining.count >= 2 else { return nil }
-                return SimilarPhotoGroup(id: group.id, photos: remaining, averageSimilarityPercent: group.averageSimilarityPercent)
+                // If the suggested Best Shot was trashed, promote the new highest-ranked remaining photo.
+                if !remaining.contains(where: \.isSuggestedBest), let first = remaining.first {
+                    remaining[0] = SimilarPhotoItem(
+                        scanItem: first.scanItem,
+                        pixelWidth: first.pixelWidth,
+                        pixelHeight: first.pixelHeight,
+                        similarityPercent: 100,
+                        isSuggestedBest: true
+                    )
+                }
+                return SimilarPhotoGroup(
+                    id: remaining[0].scanItem.path,
+                    photos: remaining,
+                    averageSimilarityPercent: group.averageSimilarityPercent
+                )
             },
             diagnostics: similarPhotos.diagnostics,
             analyzedImageCount: similarPhotos.analyzedImageCount
         )
         copy.loginItems = LoginItemsScanResult(
-            entries: loginItems.entries.filter { !trashedPaths.contains($0.scanItem.path) },
+            entries: loginItems.entries.filter { !isTrashed($0.scanItem.path) },
             diagnostics: loginItems.diagnostics
         )
         copy.securityAudit = PersistenceSecurityAuditResult(
             items: securityAudit.items.filter { item in
-                guard let scanPath = item.scanItem?.path else { return true }
-                return !trashedPaths.contains(scanPath)
+                if let scanPath = item.scanItem?.path, isTrashed(scanPath) {
+                    return false
+                }
+                if item.sourcePath.hasPrefix("/"), isTrashed(item.sourcePath) {
+                    return false
+                }
+                return true
             },
             diagnostics: securityAudit.diagnostics
         )
@@ -267,47 +337,41 @@ public struct ScanCoordinator: Sendable {
         var snap = existing
         let total = 7
         var completed = 0
-        var bytes: UInt64 = 0
 
         try Task.checkCancellation()
         snap.systemJunk = try await scanSystemJunk()
         completed += 1
-        bytes += snap.systemJunk.items.filter(\.isSelectableForTrash).reduce(0) { $0 + $1.sizeBytes }
-        onProgress(ScanProgressUpdate(moduleName: "System Junk", completedModules: completed, totalModules: total, discoveredBytes: bytes))
+        onProgress(ScanProgressUpdate(moduleName: "System Junk", completedModules: completed, totalModules: total, discoveredBytes: snap.selectableJunkBytes))
 
         try Task.checkCancellation()
         snap.developerCaches = try await scanDeveloperCaches()
         completed += 1
-        bytes += snap.developerCaches.totalSelectableBytes
-        onProgress(ScanProgressUpdate(moduleName: "Developer Caches", completedModules: completed, totalModules: total, discoveredBytes: bytes))
+        onProgress(ScanProgressUpdate(moduleName: "Developer Caches", completedModules: completed, totalModules: total, discoveredBytes: snap.selectableJunkBytes))
 
         try Task.checkCancellation()
         snap.appSafeCaches = try await scanAppSafeCaches()
         completed += 1
-        bytes += snap.appSafeCaches.totalSelectableBytes
-        onProgress(ScanProgressUpdate(moduleName: "Browser & App Caches", completedModules: completed, totalModules: total, discoveredBytes: bytes))
+        onProgress(ScanProgressUpdate(moduleName: "Browser & App Caches", completedModules: completed, totalModules: total, discoveredBytes: snap.selectableJunkBytes))
 
         try Task.checkCancellation()
         snap.heavyStorage = try await scanHeavyStorage()
         completed += 1
-        bytes += snap.heavyStorage.totalSelectableBytes
-        onProgress(ScanProgressUpdate(moduleName: "Heavy Storage & Backups", completedModules: completed, totalModules: total, discoveredBytes: bytes))
+        onProgress(ScanProgressUpdate(moduleName: "Heavy Storage & Backups", completedModules: completed, totalModules: total, discoveredBytes: snap.selectableJunkBytes))
 
         try Task.checkCancellation()
         snap.orphanedLeftovers = try await scanOrphanedLeftovers()
         completed += 1
-        bytes += snap.orphanedLeftovers.totalSelectableBytes
-        onProgress(ScanProgressUpdate(moduleName: "Orphaned Leftovers", completedModules: completed, totalModules: total, discoveredBytes: bytes))
+        onProgress(ScanProgressUpdate(moduleName: "Orphaned Leftovers", completedModules: completed, totalModules: total, discoveredBytes: snap.selectableJunkBytes))
 
         try Task.checkCancellation()
         snap.loginItems = try await scanLoginItems()
         completed += 1
-        onProgress(ScanProgressUpdate(moduleName: "Login & Launch Items", completedModules: completed, totalModules: total, discoveredBytes: bytes))
+        onProgress(ScanProgressUpdate(moduleName: "Login & Launch Items", completedModules: completed, totalModules: total, discoveredBytes: snap.selectableJunkBytes))
 
         try Task.checkCancellation()
         snap.securityAudit = try await scanSecurityAudit()
         completed += 1
-        onProgress(ScanProgressUpdate(moduleName: "Persistence Security Audit", completedModules: completed, totalModules: total, discoveredBytes: bytes))
+        onProgress(ScanProgressUpdate(moduleName: "Persistence Security Audit", completedModules: completed, totalModules: total, discoveredBytes: snap.selectableJunkBytes))
 
         snap.scannedAt = Date()
         return snap
